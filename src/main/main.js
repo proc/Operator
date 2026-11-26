@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, nativeTheme, Menu, systemPreferences, protocol, session: electronSession } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, nativeTheme, Menu, systemPreferences, protocol, Notification, powerMonitor, powerSaveBlocker, session: electronSession } = require('electron');
 const path = require('path');
 
 // Rendered from icon.svg by scripts/build-icon.js. The packaged app uses its bundle icon (icon.icns);
@@ -23,6 +23,11 @@ const attachments = require('./attachments');
 const models = require('./models');
 const { Storage, clearPendingGpuCache } = require('./storage');
 const { INIT_PROMPT } = require('./prompt');
+const { WebServer } = require('./webserver');
+const files = require('./files');
+const { Tailscale } = require('./tailscale');
+const { Scheduler, nextRun, normalizeSchedule, describe: describeSchedule } = require('./scheduler');
+const { makeScheduledTools } = require('./tools/scheduled');
 
 // GUI apps on macOS/Linux don't inherit the login shell PATH; recover it so
 // tools like rg, git, node, python resolve as they do in a terminal.
@@ -38,6 +43,8 @@ function fixPath() {
 fixPath();
 
 app.setName('Operator');
+// Windows shows notifications only for an app with an id (the installer's shortcut carries the same one).
+if (process.platform === 'win32') app.setAppUserModelId('dev.operator.desktop');
 if (process.env.OPERATOR_USER_DATA) app.setPath('userData', process.env.OPERATOR_USER_DATA);
 // One copy per settings folder: a second launch (Finder, Dock, `open`, or the packaged app while
 // `npm start` runs) focuses the existing window instead of starting another copy that would write
@@ -59,9 +66,14 @@ const agents = new Map(); // sessionId -> Agent
 const pendingPermissions = new Map(); // requestId -> { resolve, sessionId }
 let win;
 let permSeq = 0;
+let web; // web access server (browsers signed in with the web password)
+let scheduler; // scheduled tasks
+const runErrors = new Map(); // sessionId -> last error message of the current run
+const handlers = new Map(); // IPC channel -> handler, shared with web access
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+  web?.broadcast(channel, payload);
 }
 
 /** Sessions work in their project's folder; keep `cwd` in step when the project's folder changes. */
@@ -85,8 +97,9 @@ function getAgent(session) {
     getConfig: () => config.get(),
     mcp,
     connectors,
+    scheduled: { tools: (s) => (scheduler ? makeScheduledTools({ scheduler, projects, getConfig: () => config.get(), session: s }) : []) },
     persist: () => sessions.save(session),
-    emit: (type, payload) => send('agent:event', { sessionId: session.id, type, ...payload }),
+    emit: (type, payload) => { send('agent:event', { sessionId: session.id, type, ...payload }); onScheduledEvent(session.id, type, payload); },
     requestPermission: (req) =>
       new Promise((resolve) => {
         const requestId = `perm_${++permSeq}`;
@@ -99,6 +112,8 @@ function getAgent(session) {
           }
         }, { once: true });
         send('agent:event', { sessionId: session.id, type: 'permission', requestId, ...rest });
+        const sched = scheduler?.setWaiting(session.id, true);
+        if (sched) notifyScheduled(sched.task, `${sched.task.name} needs your approval`, rest.summary || `Wants to use ${rest.tool}`, session.id, true);
         if (win && !win.isFocused() && process.platform === 'darwin') app.dock?.bounce('informational');
       }),
   });
@@ -227,15 +242,84 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+// ------------------------------------------------------------------ scheduled tasks
+
+/** Start one run of a scheduled task: a new session (or its ongoing one) with the task's settings. */
+async function runScheduledTask(task, trigger) {
+  let s = null;
+  if (task.sessionMode === 'continue' && task.sessionId) { try { s = await loadSession(task.sessionId); } catch { s = null; } }
+  if (!s) {
+    const project = task.projectId && projects.get(task.projectId);
+    if (task.projectId && !project) throw new Error('Its project was removed. Pick another folder for the task.');
+    s = handlers.get('session:create')({ projectId: project?.id });
+    s.title = task.name; s._titled = true; s._userTitle = true;
+  }
+  if (agents.get(s.id)?.running) throw new Error('Its session is busy with another run');
+  const cfg = config.get();
+  if (task.providerId && cfg.providers.some((p) => p.id === task.providerId)) s.providerId = task.providerId;
+  if (task.model) s.model = task.model;
+  s.mode = task.mode || 'default';
+  s.reasoningEffort = task.reasoningEffort || 'default';
+  s.scheduledTaskId = task.id;
+  sessions.save(s);
+  runErrors.delete(s.id);
+  getAgent(s).send(task.prompt);
+  send('scheduled:started', { taskId: task.id, sessionId: s.id, trigger });
+  return s.id;
+}
+
+function onScheduledEvent(sessionId, type, payload) {
+  if (!scheduler) return;
+  if (type === 'error') runErrors.set(sessionId, payload?.message || 'Error');
+  if (type !== 'done') return;
+  const err = runErrors.get(sessionId);
+  runErrors.delete(sessionId);
+  const f = scheduler.finish(sessionId, err ? 'error' : 'done', err);
+  if (!f) return;
+  const { task } = f;
+  if (err) { if (task.notify !== 'never') notifyScheduled(task, `${task.name} failed`, err, sessionId); }
+  else if (task.notify === 'always') notifyScheduled(task, `${task.name} finished`, 'Scheduled task · click to see what it did', sessionId);
+}
+
+function notifyScheduled(task, title, body, sessionId, always = false) {
+  if (!always && task.notify === 'never') return;
+  try {
+    if (!Notification.isSupported()) return;
+    const n = new Notification({ title, body: String(body || '').slice(0, 200), silent: false });
+    n.on('click', () => {
+      if (!win || win.isDestroyed()) createWindow();
+      win.show(); win.focus();
+      send('scheduled:open', { sessionId });
+    });
+    n.show();
+  } catch {}
+}
+
+// The computer shouldn't go to sleep halfway through a run.
+let awakeId = null;
+function keepAwakeWhileRunning() {
+  const busy = scheduler.tasks.some((t) => (t.runs || []).some((r) => r.status === 'running' || r.status === 'waiting'));
+  if (busy && awakeId === null) awakeId = powerSaveBlocker.start('prevent-app-suspension');
+  if (!busy && awakeId !== null) { powerSaveBlocker.stop(awakeId); awakeId = null; }
+}
+
 // ------------------------------------------------------------------ IPC
 
 function handle(channel, fn) {
+  handlers.set(channel, fn);
   ipcMain.handle(channel, async (_e, ...args) => {
     try { return { ok: true, value: await fn(...args) }; } catch (err) { return { ok: false, error: err.message || String(err) }; }
   });
 }
 
 function registerIpc() {
+  // Web access settings: only from the app itself (the web server refuses web:* calls).
+  handle('web:status', () => web.status());
+  handle('web:update', (patch) => web.update(patch));
+  handle('web:setPassword', (pw) => web.setPassword(pw));
+  handle('web:signOutAll', () => web.signOutAll());
+  handle('web:tailscale', () => web.tailscaleStatus());
+  handle('web:setTailscale', (mode) => web.setTailscale(mode));
   handle('config:get', () => config.public());
   handle('config:update', async (patch) => {
     // Projects change only through project:* (Settings saves a whole, possibly stale, config).
@@ -295,6 +379,12 @@ function registerIpc() {
     const r = await connectors.gmail.connect(creds || {});
     return { ...r, list: connectors.list() };
   });
+  handle('connectors:github:start', () => connectors.github.startSignIn());
+  handle('connectors:github:finish', async () => { const r = await connectors.github.finishSignIn(); return r; });
+  handle('connectors:github:cancel', () => { connectors.github.cancel(); return true; });
+  handle('connectors:github:token', (token) => connectors.github.useToken(token));
+  handle('connectors:github:gh', () => connectors.github.useGh());
+  handle('connectors:github:disconnect', () => { connectors.github.disconnect(); return connectors.list(); });
   handle('connectors:gmail:cancel', () => { connectors.gmail.cancel?.(); connectors.gmail.cancel = null; return true; });
   handle('connectors:gmail:disconnect', async () => { await connectors.gmail.disconnect(); return connectors.list(); });
   handle('connectors:gmail:saveClient', ({ clientId, clientSecret } = {}) => {
@@ -305,6 +395,14 @@ function registerIpc() {
     return connectors.list();
   });
   handle('workspace:starters', (cwd) => require('./starters').starterSuggestions(cwd));
+  // File links in replies: which exist, the viewer, and opening in the user's editor.
+  handle('files:stat', (cwd, paths) => files.statPaths(cwd, paths));
+  handle('files:read', (cwd, p) => files.readForViewer(cwd, p));
+  handle('files:open', (cwd, p, line) => {
+    const cfg = config.get();
+    return files.openInEditor({ cwd, file: p, line, editor: cfg.editor || 'system', command: cfg.editorCommand || '', openPath: (abs) => shell.openPath(abs) });
+  });
+  handle('files:reveal', (cwd, p) => { shell.showItemInFolder(files.resolvePath(cwd, p)); return true; });
   handle('workspace:files', async (cwd, query) => {
     // Lightweight file list for @-mentions
     const { glob } = require('./tools/search');
@@ -355,7 +453,28 @@ function registerIpc() {
     sessions.save(s);
     return { cwd: s.cwd, projectId: p.id };
   });
-  handle('session:create', ({ cwd, projectId } = {}) => {
+  handle('session:create', (o) => createSession(o));
+  handle('scheduled:list', () => scheduler.list());
+  handle('scheduled:create', (t) => scheduler.create(t));
+  handle('scheduled:update', (id, patch) => scheduler.update(id, patch));
+  handle('scheduled:delete', (id) => scheduler.remove(id));
+  handle('scheduled:run', async (id) => {
+    const t = scheduler.get(id);
+    if (!t) throw new Error('That task no longer exists');
+    const run = await scheduler.fire(t, 'manual');
+    if (!run) throw new Error('It’s already running');
+    if (run.status === 'error') throw new Error(run.note);
+    return run;
+  });
+  // The editor's live preview: a description and the next few run times, or what's wrong.
+  handle('scheduled:preview', (schedule) => {
+    const s = normalizeSchedule(schedule);
+    const next = [];
+    let after = new Date();
+    for (let i = 0; i < 3; i++) { const n = nextRun(s, after); if (!n) break; next.push(n.toISOString()); after = n; }
+    return { describe: describeSchedule(s), next };
+  });
+  function createSession({ cwd, projectId } = {}) {
     const cfg = config.get();
     const p = cfg.providers.find((x) => x.id === cfg.activeProviderId) || cfg.providers[0];
     // A folder (Open Workspace…) means that folder's project, created if needed.
@@ -366,7 +485,7 @@ function registerIpc() {
     s.view = cfg.transcriptView || 'normal';
     config.update({ lastWorkspace: project.cwd, lastProjectId: project.id });
     return s;
-  });
+  }
   handle('session:load', async (id) => {
     const s = await loadSession(id);
     const a = agents.get(id);
@@ -571,6 +690,9 @@ function registerIpc() {
     if (!p) return false;
     pendingPermissions.delete(requestId);
     p.resolve(answer);
+    if (![...pendingPermissions.values()].some((x) => x.sessionId === p.sessionId)) scheduler?.setWaiting(p.sessionId, false);
+    // Answered in one window (the app or a browser): take the prompt down everywhere else.
+    send('agent:event', { sessionId: p.sessionId, type: 'permission:cancel', requestId });
     return true;
   });
 
@@ -585,7 +707,13 @@ function registerIpc() {
   handle('mcp:status', () => mcp.status());
   handle('mcp:restart', () => { mcp.stopAll(); return syncMcp(); });
 
-  handle('shell:openExternal', (url) => { if (/^https?:/.test(url)) shell.openExternal(url); return true; });
+  handle('shell:openExternal', (url) => {
+    if (!/^https?:/.test(url)) return true;
+    // Automated UI checks never open the user's browser.
+    if (process.env.OPERATOR_SCREENSHOT && process.env.OPERATOR_FAKE_BROWSER) { console.log('[openExternal]', url); return true; }
+    shell.openExternal(url);
+    return true;
+  });
   handle('shell:openPath', (p) => shell.openPath(p));
   handle('shell:reveal', (p) => { shell.showItemInFolder(p); return true; });
   handle('app:info', () => ({ platform: process.platform, version: app.getVersion(), home: app.getPath('home'), userData, electron: process.versions.electron }));
@@ -614,6 +742,16 @@ app.whenReady().then(() => {
   const DOCK_ICON = path.join(__dirname, '..', '..', 'assets', 'icon-dock.png');
   if (process.platform === 'darwin' && !app.isPackaged && fs.existsSync(DOCK_ICON)) { try { app.dock?.setIcon(DOCK_ICON); } catch {} }
   registerIpc();
+  web = new WebServer({ dir: userData, appRoot: path.join(__dirname, '..', '..'), handlers, tailscale: new Tailscale() });
+  web.restart().catch((e) => console.error('web access:', e));
+  scheduler = new Scheduler({
+    dir: userData,
+    run: runScheduledTask,
+    stop: (t, r) => agents.get(r.sessionId)?.abort(),
+    changed: () => { send('scheduled', scheduler.list()); keepAwakeWhileRunning(); },
+  });
+  scheduler.start();
+  powerMonitor.on('resume', () => scheduler.tick()); // runs that came due while asleep
   buildMenu();
   createWindow();
   syncMcp().catch(() => {});
@@ -621,6 +759,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  web?.stop();
+  scheduler?.stop();
   sessions?.flushAll();
   for (const a of agents.values()) a.dispose();
   mcp.stopAll();

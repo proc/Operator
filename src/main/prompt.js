@@ -6,6 +6,14 @@ const { execFileSync } = require('child_process');
 
 const INSTRUCTION_FILES = ['AGENTS.md', 'CLAUDE.md', '.operator/INSTRUCTIONS.md'];
 
+// Which shell the bash tool really uses, so the model writes commands for it (Windows may not have bash).
+function shellNote() {
+  const sh = require('./tools/shell').shellBin();
+  if (sh.kind === 'powershell') return `${sh.label} (the bash tool runs PowerShell here: write PowerShell commands, e.g. Get-ChildItem, Select-String; chain with ';')`;
+  if (sh.kind === 'cmd') return 'cmd.exe (the bash tool runs Windows cmd here: write cmd commands, e.g. dir, type, findstr)';
+  return process.platform === 'win32' ? `${sh.label} (bash on Windows: use forward slashes; Windows paths like C:\\x are /c/x)` : sh.label;
+}
+
 function readIf(p, max = 40000) {
   try {
     const s = fs.readFileSync(p, 'utf8');
@@ -58,6 +66,8 @@ function buildSystemPrompt({ cwd, mode, customInstructions, toolNames, subagent,
 - Investigate before acting: use glob/grep/read_file to understand the codebase. Batch independent read-only tool calls in parallel in one response.
 - Always read a file before editing it. Prefer edit_file with a unique old_string over rewriting whole files. Preserve existing style, indentation, and conventions.
 - For multi-step tasks, maintain a plan with todo_write and update it as you go.
+- When you mention a file, link it so the user can open it: [app.js](src/app.js), or with a line [app.js:42](src/app.js:42) (a range: src/app.js:42-50). Use paths relative to the working directory, with no backticks around the link.
+- When the user wants something to happen later or regularly ("every morning", "tomorrow at 9", "nightly"), use create_scheduled_task with a self-contained prompt. Use list_scheduled_tasks before changing or deleting one.
 - After changes, verify: run the project's build, linter, or tests when available. Fix what you break.
 - Never fabricate file contents, command output, or test results. If something fails, say so.
 - Don't add comments that just narrate the change. Don't create documentation files unless asked.
@@ -71,7 +81,7 @@ You may only use read-only tools. Do not modify files or run mutating commands. 
   }
   let env = `# Environment
 Working directory: ${cwd}
-Platform: ${process.platform} (${os.release()}), shell: ${process.env.SHELL || 'default'}
+Platform: ${process.platform} (${os.release()}), shell: ${shellNote()}
 Date: ${now.toISOString().slice(0, 10)}
 ${gitInfo(cwd)}`;
   parts.push(env);

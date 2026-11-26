@@ -165,7 +165,7 @@ class Agent {
    * @param {() => void} o.persist
    * @param {object} [o.mcp]          MCPManager
    */
-  constructor({ session, getConfig, emit, requestPermission, persist, mcp, connectors }) {
+  constructor({ session, getConfig, emit, requestPermission, persist, mcp, connectors, scheduled }) {
     this.session = session;
     this.getConfig = getConfig;
     this._emit = emit;
@@ -173,6 +173,7 @@ class Agent {
     this.persist = persist || (() => {});
     this.mcp = mcp;
     this.connectors = connectors;
+    this.scheduled = scheduled; // scheduled-task tools ({ tools(session) }), main agent only
     this.running = false;
     this.queue = [];
     this.abortController = null;
@@ -228,6 +229,7 @@ class Agent {
     if (!subagent) tools.push(...this.jobTools());
     if (this.mcp) tools.push(...this.mcp.tools());
     if (this.connectors) tools.push(...this.connectors.tools(this.session, { subagent }));
+    if (this.scheduled && !subagent) tools.push(...this.scheduled.tools(this.session));
     if (cfg.disabledTools?.length) tools = tools.filter((t) => !cfg.disabledTools.includes(t.name));
     if (this.session.mode === 'plan') tools = tools.filter((t) => t.kind === 'read' || t.kind === 'meta' || t.kind === 'network' || t.name === 'task');
     return tools;
@@ -839,7 +841,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
       const ans = await this.requestPermission({ toolCallId: tc.id, tool: name, kind: tool.kind, args, summary: tool.summarize ? tool.summarize(args) : '', preview, suggestion: permissions.suggestRule(name, args), signal });
       if (signal.aborted) return null;
       // A send is approved one at a time: never turn it into a standing rule or a mode change.
-      if (tool.kind === 'send' && (ans.decision === 'always' || ans.decision === 'allowMode')) ans.decision = 'allow';
+      if ((tool.kind === 'send' || tool.kind === 'schedule') && (ans.decision === 'always' || ans.decision === 'allowMode')) ans.decision = 'allow';
       if (ans.decision === 'always') {
         this.session.rules.push(ans.rule || permissions.suggestRule(name, args));
         this.emit('rules', { rules: this.session.rules });

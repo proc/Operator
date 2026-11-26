@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src voskmodel: data:; font-src 'self' data:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' voskmodel: data:; font-src 'self' data:">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Operator</title>
   <link rel="stylesheet" href="styles.css">
@@ -13,6 +13,7 @@
       <div class="sidebar-top drag"></div>
       <div class="sidebar-nav">
         <button id="new-session" class="nav-row" title="New session (⌘N)"></button>
+        <button id="open-scheduled" class="nav-row" title="Scheduled tasks"></button>
         <label class="nav-row search-row" title="Search sessions">
           <input id="session-search" placeholder="Search" spellcheck="false" autocomplete="off">
         </label>
@@ -73,6 +74,8 @@
   <div id="toast-root" class="toast-root"></div>
   <!-- Offline speech recognition engine (Vosk/Kaldi compiled to WebAssembly); defines window.Vosk -->
   <script src="vendor/vosk.js"></script>
+  <!-- In a browser (web access) this stands in for the app's preload bridge; in the app it does nothing -->
+  <script src="web-api.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

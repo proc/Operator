@@ -4,10 +4,46 @@ const path = require('path');
 
 const MAX_OUTPUT = 30000;
 
-function shellBin() {
-  if (process.platform === 'win32') return { bin: process.env.ComSpec || 'cmd.exe', args: (c) => ['/d', '/s', '/c', c] };
-  const sh = process.env.SHELL && /(bash|zsh|sh)$/.test(process.env.SHELL) ? process.env.SHELL : '/bin/bash';
-  return { bin: sh, args: (c) => ['-c', c] };
+const fs = require('fs');
+
+const exists = (p) => { try { return !!p && fs.statSync(p).isFile(); } catch { return false; } };
+const onPath = (name) => {
+  for (const dir of String(process.env.PATH || process.env.Path || '').split(path.delimiter)) {
+    if (dir && exists(path.join(dir, name))) return path.join(dir, name);
+  }
+  return null;
+};
+
+/**
+ * The shell commands run in. macOS/Linux: the user's bash or zsh. Windows: Git Bash when Git for
+ * Windows is installed (models write bash), otherwise PowerShell, otherwise cmd. WSL's bash.exe is
+ * skipped: it runs in a different filesystem. OPERATOR_SHELL overrides the choice.
+ */
+let cached;
+function shellBin({ refresh = false, platform = process.platform, env = process.env } = {}) {
+  if (cached && !refresh && platform === process.platform) return cached;
+  const bashLike = (bin, label) => ({ bin, args: (c) => ['-c', c], kind: 'bash', label });
+  const ps = (bin, label) => ({ bin, args: (c) => ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', c], kind: 'powershell', label });
+  let r;
+  const want = env.OPERATOR_SHELL;
+  if (want) {
+    const base = path.basename(want).toLowerCase();
+    r = /pwsh|powershell/.test(base) ? ps(want, 'PowerShell') : /^cmd(\.exe)?$/.test(base) ? { bin: want, args: (c) => ['/d', '/s', '/c', c], kind: 'cmd', label: 'cmd' } : bashLike(want, base.replace(/\.exe$/, ''));
+  } else if (platform === 'win32') {
+    const roots = [env.ProgramFiles, env.ProgramW6432, env['ProgramFiles(x86)'], env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, 'Programs'), 'C:\\Program Files'].filter(Boolean);
+    const gitBash = roots.map((r0) => path.join(r0, 'Git', 'bin', 'bash.exe')).find(exists);
+    const pwsh = onPath('pwsh.exe');
+    const winPs = env.SystemRoot && path.join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    r = gitBash ? bashLike(gitBash, 'Git Bash')
+      : pwsh ? ps(pwsh, 'PowerShell 7')
+        : exists(winPs) || onPath('powershell.exe') ? ps(exists(winPs) ? winPs : 'powershell.exe', 'Windows PowerShell')
+          : { bin: env.ComSpec || 'cmd.exe', args: (c) => ['/d', '/s', '/c', c], kind: 'cmd', label: 'cmd' };
+  } else {
+    const sh = env.SHELL && /(bash|zsh|sh)$/.test(env.SHELL) ? env.SHELL : '/bin/bash';
+    r = bashLike(sh, path.basename(sh));
+  }
+  if (platform === process.platform) cached = r;
+  return r;
 }
 
 function killTree(p) {
@@ -16,7 +52,7 @@ function killTree(p) {
     if (process.platform === 'win32') spawn('taskkill', ['/pid', String(p.pid), '/T', '/F']);
     else process.kill(-p.pid, 'SIGTERM');
   } catch { try { p.kill('SIGTERM'); } catch {} }
-  setTimeout(() => { try { if (p.exitCode == null) process.kill(-p.pid, 'SIGKILL'); } catch {} }, 2000).unref?.();
+  if (process.platform !== 'win32') setTimeout(() => { try { if (p.exitCode == null) process.kill(-p.pid, 'SIGKILL'); } catch {} }, 2000).unref?.();
 }
 
 function truncateMiddle(s, max = MAX_OUTPUT) {
@@ -150,4 +186,4 @@ const killShell = {
   },
 };
 
-module.exports = { bash, bashOutput, killShell, killTree, truncateMiddle, stripAnsi };
+module.exports = { bash, bashOutput, killShell, killTree, truncateMiddle, stripAnsi, shellBin };

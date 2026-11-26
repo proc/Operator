@@ -62,6 +62,8 @@ function decide({ mode, tool, args, cwd, sessionRules }) {
   if (kind === 'read' || kind === 'meta') return 'allow';
   // Sending on the user's behalf (e.g. email) is always confirmed, whatever the mode or rules.
   if (kind === 'send') return mode === 'plan' ? 'deny' : 'ask';
+  // Scheduled tasks run later with nobody watching: confirmed one at a time (Bypass excepted), never by a rule.
+  if (kind === 'schedule') return mode === 'plan' ? 'deny' : mode === 'bypass' ? 'allow' : 'ask';
   if (matchesRules(sessionRules, tool.name, args)) return 'allow';
   if (mode === 'bypass') return 'allow';
   if (mode === 'plan') return 'deny';

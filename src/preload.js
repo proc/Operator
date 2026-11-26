@@ -27,6 +27,12 @@ contextBridge.exposeInMainWorld('api', {
     gmailDisconnect: () => call('connectors:gmail:disconnect'),
     gmailCancel: () => call('connectors:gmail:cancel'),
     gmailSaveClient: (creds) => call('connectors:gmail:saveClient', creds),
+    githubStart: () => call('connectors:github:start'),
+    githubFinish: () => call('connectors:github:finish'),
+    githubCancel: () => call('connectors:github:cancel'),
+    githubToken: (token) => call('connectors:github:token', token),
+    githubUseGh: () => call('connectors:github:gh'),
+    githubDisconnect: () => call('connectors:github:disconnect'),
   },
   workspace: {
     pick: () => call('workspace:pick'),
@@ -34,6 +40,12 @@ contextBridge.exposeInMainWorld('api', {
     starters: (cwd) => call('workspace:starters', cwd),
   },
   sessions: { list: () => call('sessions:list') },
+  files: {
+    stat: (cwd, paths) => call('files:stat', cwd, paths),
+    read: (cwd, p) => call('files:read', cwd, p),
+    open: (cwd, p, line) => call('files:open', cwd, p, line),
+    reveal: (cwd, p) => call('files:reveal', cwd, p),
+  },
   localnet: { probe: (url) => call('localnet:probe', url), openSettings: () => call('localnet:openSettings') },
   projects: {
     list: () => call('projects:list'),
@@ -94,10 +106,26 @@ contextBridge.exposeInMainWorld('api', {
     openPath: (p) => call('shell:openPath', p),
     reveal: (p) => call('shell:reveal', p),
   },
+  web: {
+    status: () => call('web:status'),
+    update: (patch) => call('web:update', patch),
+    setPassword: (pw) => call('web:setPassword', pw),
+    signOutAll: () => call('web:signOutAll'),
+    tailscale: () => call('web:tailscale'),
+    setTailscale: (mode) => call('web:setTailscale', mode),
+  },
+  scheduled: {
+    list: () => call('scheduled:list'),
+    create: (t) => call('scheduled:create', t),
+    update: (id, patch) => call('scheduled:update', id, patch),
+    delete: (id) => call('scheduled:delete', id),
+    run: (id) => call('scheduled:run', id),
+    preview: (schedule) => call('scheduled:preview', schedule),
+  },
   app: { info: () => call('app:info') },
   pathForFile: (file) => { try { return webUtils.getPathForFile(file); } catch { return null; } },
   on: (channel, fn) => {
-    const allowed = ['agent:event', 'menu', 'mcp:status', 'voice:progress', 'localnet'];
+    const allowed = ['agent:event', 'menu', 'mcp:status', 'voice:progress', 'localnet', 'scheduled', 'scheduled:started', 'scheduled:open'];
     if (!allowed.includes(channel)) throw new Error('channel not allowed');
     const h = (_e, payload) => fn(payload);
     ipcRenderer.on(channel, h);

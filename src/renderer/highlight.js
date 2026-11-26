@@ -4,6 +4,7 @@
 import hljs from '../../node_modules/@highlightjs/cdn-assets/es/highlight.min.js';
 import { LANGUAGES } from './vendor/hljs-index.js';
 import { escapeHtml } from './util.js';
+import { highlightShell } from './shell-highlight.js';
 
 const GRAMMARS = '../../node_modules/@highlightjs/cdn-assets/es/languages/';
 
@@ -144,6 +145,8 @@ export function highlightCode(code, lang, { auto = false } = {}) {
   const text = String(code ?? '');
   const l = resolveLanguage(lang);
   if (l === 'plaintext') return { html: escapeHtml(text), language: 'plaintext', pending: false };
+  // Our own shell highlighter: it colours command names, which highlight.js's grammar doesn't.
+  if (l === 'bash') return { html: highlightShell(text), language: 'bash', pending: false };
   if (l && hljs.getLanguage(l)) {
     try { return { html: hljs.highlight(text, { language: l, ignoreIllegals: true }).value, language: l, pending: false }; } catch {}
   }

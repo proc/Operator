@@ -3,16 +3,22 @@
 import { h, icon, escapeHtml, fmtDuration, textOf, relTime, fill, add } from './util.js';
 import { renderMarkdown, renderStreaming } from './markdown.js';
 import { highlightCode, splitHtmlLines, langForPath, whenLanguage } from './highlight.js';
+import { highlightShell } from './shell-highlight.js';
+import { splitTrailer, outputKind, diffHtml } from './output-kind.js';
 
 const TOOL_ICONS = {
   read_file: 'file', write_file: 'edit', edit_file: 'edit', list_dir: 'folder', glob: 'search', grep: 'search',
   bash: 'terminal', bash_output: 'terminal', kill_shell: 'terminal', web_fetch: 'globe', todo_write: 'list', task: 'bot',
   gmail_search: 'mail', gmail_read: 'mail', gmail_list_labels: 'mail', gmail_list_drafts: 'mail', gmail_create_draft: 'mail', gmail_send: 'send', gmail_send_draft: 'send', gmail_modify: 'mail',
+  github_repo: 'branch', github_list_issues: 'branch', github_list_pull_requests: 'branch', github_read: 'branch', github_pull_request_files: 'branch', github_checks: 'branch', github_create_issue: 'branch', github_comment: 'branch', github_create_pull_request: 'branch', github_review_pull_request: 'branch', github_merge_pull_request: 'branch', github_update_issue: 'branch',
+  list_scheduled_tasks: 'clock', create_scheduled_task: 'clock', update_scheduled_task: 'clock', delete_scheduled_task: 'clock', run_scheduled_task: 'clock',
 };
 const TOOL_LABELS = {
   read_file: 'Read', write_file: 'Write', edit_file: 'Edit', list_dir: 'List', glob: 'Glob', grep: 'Grep',
   bash: 'Bash', bash_output: 'Shell output', kill_shell: 'Kill shell', web_fetch: 'Fetch', todo_write: 'Tasks', task: 'Agent',
   gmail_search: 'Search mail', gmail_read: 'Read email', gmail_list_labels: 'Gmail labels', gmail_list_drafts: 'Drafts', gmail_create_draft: 'Draft email', gmail_send: 'Send email', gmail_send_draft: 'Send draft', gmail_modify: 'Organize mail',
+  github_repo: 'Repository', github_list_issues: 'Issues', github_list_pull_requests: 'Pull requests', github_read: 'Read', github_pull_request_files: 'PR files', github_checks: 'Checks', github_create_issue: 'New issue', github_comment: 'Comment', github_create_pull_request: 'Open PR', github_review_pull_request: 'Review', github_merge_pull_request: 'Merge', github_update_issue: 'Update issue',
+  list_scheduled_tasks: 'Scheduled tasks', create_scheduled_task: 'Schedule', update_scheduled_task: 'Update schedule', delete_scheduled_task: 'Delete schedule', run_scheduled_task: 'Run task',
 };
 const MAX_PROGRESS = 60000;
 
@@ -41,9 +47,46 @@ function summarize(name, args) {
     case 'gmail_create_draft': case 'gmail_send': return [args.to || (args.reply_to_message_id ? 'reply' : ''), args.subject].filter(Boolean).join(' · ');
     case 'gmail_send_draft': return s(args.draft_id);
     case 'gmail_modify': return `${s(args.action)}${Array.isArray(args.message_ids) ? ` · ${args.message_ids.length} message${args.message_ids.length === 1 ? '' : 's'}` : ''}`;
+    case 'github_repo': return s(args.repo);
+    case 'github_list_issues': return s(args.query) || [args.state, args.labels].filter(Boolean).join(' ') || 'open';
+    case 'github_list_pull_requests': return s(args.head) || s(args.state) || 'open';
+    case 'github_read': case 'github_pull_request_files': case 'github_comment': case 'github_merge_pull_request': case 'github_update_issue': return args.number != null ? `#${args.number}${args.repo ? `  ${args.repo}` : ''}` : '';
+    case 'github_checks': return args.number != null ? `#${args.number}` : s(args.ref) || 'current branch';
+    case 'github_create_issue': case 'github_create_pull_request': return s(args.title);
+    case 'github_review_pull_request': return args.number != null ? `#${args.number} ${s(args.event).toLowerCase().replace('_', ' ')}` : '';
+    case 'list_scheduled_tasks': return '';
+    case 'create_scheduled_task': return [args.name, args.schedule && `${args.schedule}${args.time ? ` ${args.time}` : ''}${args.cron ? ` ${args.cron}` : ''}`].filter(Boolean).join(' · ');
+    case 'update_scheduled_task': case 'delete_scheduled_task': case 'run_scheduled_task': return s(args.task_id);
     case 'todo_write': return Array.isArray(args.todos) ? `${args.todos.filter((t) => t?.status === 'completed').length}/${args.todos.length} completed` : '';
     default: { const j = JSON.stringify(args); return j.length > 2 ? j.slice(0, 160) : ''; }
   }
+}
+
+/** What a GitHub post looks like before the user approves it. */
+function renderGitHubPreview(g) {
+  const fields = (g.fields || []).filter(([, v]) => v);
+  return h('div.gh-preview',
+    h('div.gh-head', icon('branch'), h('span.gh-repo', g.repo + (g.number ? `#${g.number}` : '')), g.title && g.action !== 'issue' && g.action !== 'pr' ? h('span.gh-sub', g.title) : null),
+    g.title && (g.action === 'issue' || g.action === 'pr') ? h('div.gh-title', g.title) : null,
+    fields.length ? h('div.gh-fields', fields.map(([k, v]) => h('div.sp-row', h('span.sp-k', k), h('span.sp-v', v)))) : null,
+    g.body ? h('div.gh-body.assistant-text', { html: renderMarkdown(g.body) }) : (g.action === 'comment' || g.action === 'issue' ? h('div.gh-body.empty', '(no text)') : null));
+}
+
+/** What a scheduled-task approval shows: the task as it will be saved, and when it runs. */
+function renderSchedulePreview(x) {
+  const fmt = (iso) => new Date(iso).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const changed = new Set(x.changed || []);
+  const mark = (...keys) => (keys.some((k) => changed.has(k)) ? '.changed' : '');
+  const row = (k, v, cls = '') => (v ? h('div.sp-row' + cls, h('span.sp-k', k), h('span.sp-v', v)) : null);
+  return h('div.sched-perm' + (x.action === 'delete' ? '.del' : ''),
+    h('div.sp-head', icon('clock'), h('strong', x.name || 'Scheduled task'), x.enabled ? null : h('span.sp-tag', 'Paused')),
+    row('When', x.describe, mark('schedule')),
+    x.next?.length ? row('Next runs', x.next.map(fmt).join(' · '), mark('schedule')) : null,
+    row('Project', x.project, mark('project')),
+    row('Permissions', x.mode, mark('mode')),
+    row('Model', x.model, mark('model')),
+    row('Each run', x.sessionMode, mark('sessionMode')),
+    x.action === 'delete' || x.action === 'run' ? null : h('div.sp-prompt' + mark('prompt'), x.prompt || ''));
 }
 
 /** Checklist for a task list; items that changed since `prev` are highlighted. */
@@ -137,9 +180,58 @@ export function codePre(text, lang, cls = 'pre.out.hl') {
   return el;
 }
 
+/** A shell command as shown on a tool card: "$ " prompt, highlighted, with a copy button. */
+function commandBlock(cmd) {
+  const btn = h('button.msg-act.cmd-copy', {
+    title: 'Copy command', 'aria-label': 'Copy command',
+    on: { click: (e) => {
+      e.stopPropagation();
+      navigator.clipboard.writeText(cmd).then(() => {
+        fill(btn, icon('check')); btn.classList.add('copied');
+        setTimeout(() => { fill(btn, icon('copy')); btn.classList.remove('copied'); }, 1200);
+      }).catch(() => {});
+    } },
+  }, icon('copy'));
+  return h('div.cmd-wrap', codePre(cmd, 'bash', 'div.cmd'), btn);
+}
+
 const looksJson = (t) => { const s = String(t).trim(); if (!/^[[{]/.test(s) || s.length > 200000) return false; try { JSON.parse(s); return true; } catch { return false; } };
 
 /** grep content output ("path:line:text") with the matched code highlighted by file type. */
+/** The one-line summary in a tool row. A bash command without a description shows highlighted. */
+function setSummary(el, name, args) {
+  if (name === 'bash' && args && !args.description && args.command) {
+    const line = String(args.command).split('\n')[0];
+    el.classList.add('t-cmd');
+    el.innerHTML = highlightShell(line.length > 300 ? line.slice(0, 300) : line) + (String(args.command).includes('\n') ? ' <span class="t-more">…</span>' : '');
+    return;
+  }
+  el.classList.remove('t-cmd');
+  el.textContent = summarize(name, args);
+}
+
+/**
+ * A finished command's output: diffs, JSON, printed source files and search matches highlighted,
+ * anything else as plain text, with Operator's status line ("Exit code: 1") dimmed underneath.
+ * Returns { out, trailer } elements; `out` is what new output fades into.
+ */
+function renderCommandOutput(command, content, rerender) {
+  const { body, trailer, exit } = splitTrailer(content);
+  const kind = outputKind(command, body);
+  let out = null;
+  if (kind?.kind === 'diff') out = h('pre.out.hl.diff-out', { html: diffHtml(body) });
+  else if (kind?.kind === 'json') { const t = body.trim(); out = h('pre.out.hl', { html: highlightCode(t.length < 200000 ? JSON.stringify(JSON.parse(t), null, 2) : t, 'json').html }); }
+  else if (kind?.kind === 'code') {
+    const lang = langForPath(kind.path);
+    const r = lang ? highlightCode(body, lang) : null;
+    if (r && !r.pending) out = h('pre.out.hl', { html: r.html });
+    else if (r?.pending) whenLanguage(lang, rerender); // grammar loading: plain until it's ready
+  } else if (kind?.kind === 'grep') out = renderGrepOutput(body);
+  out ||= h('pre.out', body);
+  const tr = trailer ? h('div.out-trailer' + (exit ? '.fail' : trailer.startsWith('Exit code') ? '' : '.fail'), trailer) : null;
+  return { out, trailer: tr };
+}
+
 function renderGrepOutput(text) {
   const lines = String(text).split('\n');
   if (!lines.some((l) => /^[^:\n]+:\d+[:-]/.test(l))) return null;
@@ -211,8 +303,9 @@ function fadeIn(root, st, grow) {
 }
 
 export class Transcript {
-  constructor(root, scroller, { onPermission, onAction, onMessageAction }) {
+  constructor(root, scroller, { onPermission, onAction, onMessageAction, onRendered }) {
     this.onMessageAction = onMessageAction;
+    this.onRendered = onRendered; // a finished reply's HTML is in place (file links get checked)
     this.root = root;
     this.scroller = scroller;
     this.onPermission = onPermission;
@@ -652,7 +745,7 @@ export class Transcript {
 
   ensureReasoning(a) {
     if (a.reasoningEl) return;
-    const body = h('div.reasoning-body');
+    const body = h('div.reasoning-body.assistant-text'); // thinking is markdown too: lists, code, headings
     const label = h('span.label', 'Thinking…');
     a.reasoningEl = h('details.reasoning.live', h('summary', icon('chevron', 'chev'), icon('brain'), label), body);
     // Verbose view shows thinking as it streams. A block the user collapses (or opens) stays that way.
@@ -679,13 +772,13 @@ export class Transcript {
         const key = t.id && !this.tools.get(t.id)?.final ? t.id : `${id}-${i}`;
         if (!this.tools.has(key) && t.name) {
           const card = this.createToolCard({ id: key, function: { name: t.name, arguments: '' } }, a);
-          card.el.classList.add('preparing');
+          card.el.classList.add('preparing', 'fade-in'); // appears mid-stream: fade like the text
         }
         const card = this.tools.get(key);
         if (!card || card.final) continue;
         if (t.fields && Object.keys(t.fields).length) {
           card.args = { ...card.args, ...t.fields };
-          card.sumEl.textContent = summarize(card.name, card.args);
+          setSummary(card.sumEl, card.name, card.args);
         }
         card.metaEl.textContent = t.argsLength >= 1000 ? `${(t.argsLength / 1000).toFixed(1)}k chars` : '';
       }
@@ -698,7 +791,7 @@ export class Transcript {
     this.raf = 0;
     for (const a of this.pendingRender) {
       if (a.reasoningBody) {
-        a.reasoningBody.textContent = a.reasoning;
+        a.reasoningBody.innerHTML = renderStreaming(a.reasoning);
         fadeIn(a.reasoningBody, (a.thinkFade ||= {}), true);
         a.reasoningBody.scrollTop = a.reasoningBody.scrollHeight;
       }
@@ -721,7 +814,8 @@ export class Transcript {
     a.reasoning = m._reasoning || a.reasoning;
     if (a.reasoning) {
       this.ensureReasoning(a);
-      a.reasoningBody.textContent = a.reasoning;
+      a.reasoningBody.innerHTML = renderMarkdown(a.reasoning);
+      this.onRendered?.(a.reasoningBody);
       if (wasLive) fadeIn(a.reasoningBody, (a.thinkFade ||= {}), false); // let in-flight fades finish
       a.thinkFade = null;
       a.reasoningEl.classList.remove('live');
@@ -733,6 +827,7 @@ export class Transcript {
       a.textEl.classList.remove('streaming-cursor');
       a.textEl.innerHTML = renderMarkdown(a.text);
       if (wasLive) fadeIn(a.textEl, (a.textFade ||= {}), false); // let in-flight fades finish
+      this.onRendered?.(a.textEl);
       a.textFade = null;
     } else if (a.textEl) { a.textEl.remove(); a.textEl = null; }
     // Replace any "preparing" placeholder cards with real ones
@@ -748,9 +843,10 @@ export class Transcript {
       let card = this.tools.get(tc.id);
       if (!card) {
         card = this.createToolCard(tc, a);
+        if (wasLive) card.el.classList.add('fade-in');
       } else {
         card.args = safeParse(tc.function.arguments);
-        card.sumEl.textContent = summarize(card.name, card.args);
+        setSummary(card.sumEl, card.name, card.args);
         card.el.classList.remove('preparing');
         card.metaEl.textContent = '';
       }
@@ -758,7 +854,7 @@ export class Transcript {
       card.args = safeParse(tc.function.arguments);
       card.raw = tc.function.arguments;
       const res = toolMsgs.get(tc.id);
-      if (res) this.toolResult(tc.id, res);
+      if (res) this.toolResult(tc.id, res, wasLive);
       else this.setToolStatus(tc.id, live ? 'pending' : 'cancelled');
     }
     if (a.text.trim() && !a.actionsEl) {
@@ -783,7 +879,8 @@ export class Transcript {
     const isMcp = name.startsWith('mcp__');
     const label = TOOL_LABELS[name] || (isMcp ? name.split('__').slice(1).join(' › ') : name);
     const statusEl = h('span.t-status');
-    const sumEl = h('span.t-sum', summarize(name, args));
+    const sumEl = h('span.t-sum');
+    setSummary(sumEl, name, args);
     const metaEl = h('span.t-meta');
     const statEl = h('span.t-stat');
     const iconEl = h('span.t-icon', icon(isMcp ? 'plug' : TOOL_ICONS[name] || 'sparkle'), h('span.spinner.t-spin'));
@@ -846,7 +943,12 @@ export class Transcript {
     const card = this.tools.get(id);
     if (!card) return;
     card.progress += chunk;
-    if (card.progress.length > MAX_PROGRESS) card.progress = '…' + card.progress.slice(-MAX_PROGRESS);
+    card.live = true;
+    if (card.progress.length > MAX_PROGRESS) {
+      const before = card.progress.length;
+      card.progress = '…' + card.progress.slice(-MAX_PROGRESS);
+      card.progressTrim = (card.progressTrim || 0) + before - card.progress.length; // keeps fade offsets aligned
+    }
     if (card.name === 'task') {
       if (!card.stepsEl) { card.stepsEl = h('div.sub-steps'); card.el.insertBefore(card.stepsEl, card.body); }
       const lines = card.progress.trim().split('\n');
@@ -858,16 +960,17 @@ export class Transcript {
       card.progressScheduled = true;
       requestAnimationFrame(() => {
         card.progressScheduled = false;
-        if (card.outEl) followTail(card.body, () => { card.outEl.textContent = card.progress; });
+        if (card.outEl) followTail(card.body, () => { card.outEl.textContent = card.progress; this.fadeOutput(card); });
         this.scrollToBottom();
       });
     }
   }
 
-  toolResult(id, msg) {
+  toolResult(id, msg, live = true) {
     const card = this.tools.get(id);
     if (!card) return;
     card.result = msg;
+    card.live = live; // fade the output in when it arrives during a turn
     const status = msg._status || 'done';
     this.setToolStatus(id, status);
     const meta = msg._meta || {};
@@ -875,7 +978,7 @@ export class Transcript {
     if (msg._ms != null && msg._ms > 400) parts.push(fmtDuration(msg._ms));
     if (card.name === 'bash' && meta.exitCode != null && meta.exitCode !== 0) parts.push(`exit ${meta.exitCode}`);
     if (card.name === 'read_file' && meta.lines) parts.push(`${meta.lines} lines`);
-    if ((card.name === 'grep' || card.name === 'glob') && meta.count != null) parts.push(`${meta.count} results`);
+    if ((card.name === 'grep' || card.name === 'glob') && meta.count != null) parts.push(`${meta.count} result${meta.count === 1 ? "" : "s"}`);
     if (card.name === 'task' && meta.steps) parts.push(`${meta.steps} steps`);
     if (meta.background) parts.push(`in background · ${meta.jobId || meta.shellId}`);
     card.metaEl.textContent = parts.join(' · ');
@@ -908,10 +1011,26 @@ export class Transcript {
     if (card.name === 'bash' || card.name === 'task') card.el.classList.toggle('open', status === 'error');
     if (autoOpen) card.el.classList.add('open');
     if (card.el.classList.contains('open')) this.buildToolBody(card);
+    else card.live = false; // collapsed: opening it later shouldn't replay the fade
+  }
+
+  // New command output fades in like streamed text: only characters added since the last frame,
+  // and in-flight fades resume after the element is rewritten.
+  fadeOutput(card) {
+    if (!card.outEl || !card.live) return;
+    const st = (card.outFade ||= { end: 0 });
+    if (card.progressTrim) {
+      const d = card.progressTrim; card.progressTrim = 0;
+      st.end = Math.max(0, st.end - d);
+      st.fades = (st.fades || []).map((f) => ({ ...f, start: Math.max(0, f.start - d), end: Math.max(0, f.end - d) }));
+    }
+    fadeIn(card.outEl, st, true);
   }
 
   buildToolBody(card) {
     if (card.bodyBuilt && card.result) return;
+    const fadeResult = card.live && card.result && !card.resultFaded; // a result that just arrived, not one opened later
+    if (fadeResult) card.resultFaded = true;
     const body = card.body;
     // Command output reads like a terminal: show its end, unless the user scrolled up inside it.
     const followOutput = (card.name === 'bash' || card.name === 'bash_output' || card.name === 'task') && !card.bodyScrolledUp;
@@ -927,11 +1046,20 @@ export class Transcript {
     const args = card.args || {};
     const res = card.result;
     if (card.name === 'bash') {
-      add(body, codePre(args.command || '', 'bash', 'div.cmd'));
-      card.outEl = h('pre.out', res ? String(res.content) : card.progress || '');
-      add(body, card.outEl);
+      add(body, commandBlock(args.command || ''));
+      if (res) {
+        const r = renderCommandOutput(args.command || '', String(res.content), () => { card.bodyBuilt = false; if (card.el.classList.contains('open')) this.buildToolBody(card); });
+        card.outEl = r.out;
+        add(body, r.out, r.trailer);
+      } else {
+        card.outEl = h('pre.out', card.progress || '');
+        add(body, card.outEl);
+      }
+      if (card.live && (fadeResult || !res)) this.fadeOutput(card);
     } else if ((card.name === 'edit_file' || card.name === 'write_file') && res?._meta?.diff != null) {
       add(body, renderDiff(res._meta.diff, args.path));
+    } else if (res?._meta?.schedule) {
+      add(body, renderSchedulePreview(res._meta.schedule)); // the task as saved
     } else if (card.name === 'todo_write' && res?._meta?.todos) {
       add(body, renderTodoList(res._meta.todos, card.prevTodos));
     } else if (card.name === 'task') {
@@ -954,6 +1082,7 @@ export class Transcript {
         if (res._image) add(body, h('img', { src: res._image }));
       }
     }
+    if (fadeResult && card.name !== 'bash') for (const el of body.children) el.classList.add('fade-in');
     card.bodyBuilt = !!res;
     if (followOutput) body.scrollTop = body.scrollHeight;
   }
@@ -967,7 +1096,8 @@ export class Transcript {
     const wrap = h('div.perm');
     const verb = p.kind === 'edit' ? (p.tool === 'write_file' ? 'create/overwrite this file' : 'make this edit')
       : p.kind === 'exec' ? 'run this command' : p.kind === 'network' ? 'fetch this URL'
-      : p.kind === 'send' ? 'send this email' : p.tool === 'gmail_create_draft' ? 'save this draft in Gmail' : p.tool === 'gmail_modify' ? `${String(p.args?.action || 'change').replace(/_/g, ' ')} ${p.args?.message_ids?.length || ''} message(s) in Gmail` : `use ${p.tool}`;
+      : p.kind === 'schedule' ? ({ create_scheduled_task: 'create this scheduled task', update_scheduled_task: 'change this scheduled task', delete_scheduled_task: 'delete this scheduled task', run_scheduled_task: 'run this scheduled task now' })[p.tool] || 'change scheduled tasks'
+      : p.kind === 'send' ? (p.preview?.github?.question || 'send this email') : p.tool === 'gmail_create_draft' ? 'save this draft in Gmail' : p.tool === 'gmail_modify' ? `${String(p.args?.action || 'change').replace(/_/g, ' ')} ${p.args?.message_ids?.length || ''} message(s) in Gmail` : `use ${p.tool}`;
     add(wrap, h('div.perm-q', icon('sparkle'), `Allow Operator to ${verb}?`));
     if (!card) {
       // Standalone (e.g. sub-agent tool calls)
@@ -982,6 +1112,14 @@ export class Transcript {
         h('div.em-body', e.body || '(empty)'));
       if (card) { card.body.textContent = ''; add(card.body, emailEl); card.el.classList.add('open'); card.bodyBuilt = true; }
       else add(wrap, emailEl);
+    } else if (p.preview?.github) {
+      const el = renderGitHubPreview(p.preview.github);
+      if (card) { card.body.textContent = ''; add(card.body, el); card.el.classList.add('open'); card.bodyBuilt = true; }
+      else add(wrap, el);
+    } else if (p.preview?.schedule) {
+      const el = renderSchedulePreview(p.preview.schedule);
+      if (card) { card.body.textContent = ''; add(card.body, el); card.el.classList.add('open'); card.bodyBuilt = true; }
+      else add(wrap, el);
     } else if (p.preview?.text != null && card) {
       card.body.textContent = '';
       add(card.body, renderDiff(p.preview.text, p.args.path));
@@ -992,7 +1130,7 @@ export class Transcript {
       card.el.classList.add('open');
     } else if (card && p.tool === 'bash') {
       card.body.textContent = '';
-      add(card.body, codePre(p.args.command, 'bash', 'div.cmd'), h('div', { style: { height: '8px' } }));
+      add(card.body, commandBlock(p.args.command), h('div', { style: { height: '8px' } }));
       card.el.classList.add('open');
     }
     const respond = (decision, extra = {}) => {
@@ -1003,9 +1141,9 @@ export class Transcript {
     const ruleLabel = p.suggestion?.prefix ? `Always allow \`${p.suggestion.prefix}\`` : `Always allow ${p.tool}`;
     const actions = h('div.perm-actions',
       p.kind === 'send'
-        ? h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, icon('send'), 'Send')
+        ? h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, icon('send'), p.preview?.github?.button || 'Send')
         : h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, 'Allow', h('kbd', '↵')),
-      p.kind === 'send' ? null
+      p.kind === 'send' || p.kind === 'schedule' ? null // approved one at a time
         : p.kind === 'edit'
           ? h('button.btn.btn-sm', { on: { click: () => respond('allowMode') } }, 'Allow all edits this session')
           : h('button.btn.btn-sm', { on: { click: () => respond('always', { rule: p.suggestion }) } }, ruleLabel.replace(/`/g, '"')),

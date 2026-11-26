@@ -12,7 +12,10 @@
     "prestart": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
     "predev": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
     "build:whisper": "node scripts/build-whisper.js",
+    "dist:dir": "node scripts/build-icon.js && node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js && electron-builder --mac dir --arm64",
     "dist": "node scripts/build-icon.js && node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js && electron-builder --mac --arm64",
+    "dist:win": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js --optional && node scripts/prepare-dist.js win32-x64 && electron-builder --win --x64",
+    "dist:win:arm64": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js --optional && node scripts/prepare-dist.js win32-arm64 && electron-builder --win --arm64",
     "icon": "node scripts/build-icon.js --force"
   },
   "license": "MIT",
@@ -50,7 +53,7 @@
     "mac": {
       "target": [
         {
-          "target": "dir",
+          "target": "dmg",
           "arch": [
             "arm64"
           ]
@@ -76,12 +79,60 @@
         "NSLocalNetworkUsageDescription": "Operator connects to AI model servers and tools on your local network (for example a model server at a 10.x or 192.168.x address)."
       }
     },
+    "dmg": {
+      "title": "Operator ${version}",
+      "artifactName": "Operator-${version}-${arch}.${ext}",
+      "icon": "assets/icon.png",
+      "window": {
+        "width": 540,
+        "height": 380
+      },
+      "contents": [
+        {
+          "x": 140,
+          "y": 180,
+          "type": "file"
+        },
+        {
+          "x": 400,
+          "y": 180,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "assets/icon-dock.png",
+      "artifactName": "Operator-${version}-win-${arch}.${ext}",
+      "extraResources": [
+        {
+          "from": "vendor/whisper/win32-${arch}",
+          "to": "whisper/win32-${arch}",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "Operator",
+      "artifactName": "Operator-Setup-${version}-${arch}.${ext}"
+    },
     "extraResources": [
       {
         "from": ".",
         "to": ".",
         "filter": [
-          "google-oauth.json"
+          "google-oauth.json",
+          "github-oauth.json"
         ]
       }
     ]

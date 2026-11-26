@@ -30,7 +30,7 @@ const run = (cmd, a, opts = {}) => execFileSync(cmd, a, { stdio: optional ? 'pip
 async function main() {
   if (fs.existsSync(out) && !args.includes('--force')) { log('already built:', path.relative(root, out)); return; }
   for (const tool of ['cmake', 'tar']) {
-    try { execFileSync(tool, ['--version'], { stdio: 'ignore' }); } catch { throw new Error(`${tool} is required to build the Whisper engine (macOS: brew install cmake; Xcode command line tools for the compiler).`); }
+    try { execFileSync(tool, ['--version'], { stdio: 'ignore' }); } catch { throw new Error(`${tool} is required to build the Whisper engine (macOS: brew install cmake and the Xcode command line tools; Windows: CMake and Visual Studio Build Tools with “Desktop development with C++”).`); }
   }
   fs.mkdirSync(path.dirname(buildDir), { recursive: true });
   const tarball = `${buildDir}.tar.gz`;

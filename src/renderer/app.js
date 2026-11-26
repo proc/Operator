@@ -2,6 +2,8 @@ import { h, $, icon, icons, fmtTokens, fmtDuration, fmtBytes, timeGroup, basenam
 import { Transcript, renderTodoList, renderDiff } from './transcript.js';
 import { renderMarkdown } from './markdown.js';
 import { openSettings, applyTheme } from './settings.js';
+import { openScheduled } from './scheduled.js';
+import { linkifyFiles, showFile } from './filelinks.js';
 import { openMenu, closeMenu, menuIsOpen } from './menu.js';
 import { openContextPanel, closeContextPanel, contextBar } from './context.js';
 import { createLiveWhisper } from './live-whisper.js';
@@ -28,6 +30,7 @@ const EFFORTS = [
 const SLASH = [
   { name: '/init', desc: 'Generate an AGENTS.md for this workspace' },
   { name: '/compact', desc: 'Summarize the conversation to free up context (optional focus)' },
+  { name: '/schedule', desc: 'Run a prompt on a schedule (opens the editor; text after it becomes the prompt)' },
   { name: '/clear', desc: 'Clear this conversation' },
   { name: '/new', desc: 'Start a new session' },
   { name: '/model', desc: 'Switch model: /model <name>' },
@@ -108,6 +111,7 @@ function renderSuggestion() {
 
 const transcript = new Transcript($('#transcript'), el.scroller, {
   onMessageAction: (action, m, ctx) => onMessageAction(action, m, ctx),
+  onRendered: (node) => linkifyFiles(node, state.current?.cwd, api),
   onAction: async (action, arg) => {
     if (action === 'prompt') { fillComposer(arg); return; }
     if (action === 'cancelJob') { stopJobs([arg]); return; }
@@ -246,7 +250,12 @@ async function init() {
   const mod = state.info?.platform === 'darwin' ? '⌘' : 'Ctrl+';
   add($('#new-session'), icon('compose'), h('span.nr-label', 'New session'), h('span.nr-kbd', `${mod}N`));
   $('.search-row').prepend(icon('search'));
+  add($('#open-scheduled'), icon('clock'), h('span.nr-label', 'Scheduled'));
   add($('#open-settings'), icon('gear'), 'Settings');
+  if (api.isWeb) { // signed in from a browser (web access)
+    const out = h('button#web-sign-out.btn.btn-ghost.btn-sm', { title: 'Sign out of this browser', on: { click: () => api.web.signOut() } }, icon('globe'), 'Sign out');
+    $('#open-settings').after(out);
+  }
   $('#toggle-sidebar').innerHTML = icons.sidebar;
   $('#toggle-inspector').innerHTML = icons.inspector;
   $('#attach-btn').innerHTML = icons.plus;
@@ -258,6 +267,10 @@ async function init() {
   setInterval(() => transcript.refreshTimes(), 60000);
   api.on('agent:event', onAgentEvent);
   api.on('menu', onMenu);
+  // Scheduled runs start sessions on their own: show them, and open one from its notification.
+  api.on('scheduled', () => refreshSessions().catch(() => {}));
+  api.on('scheduled:started', () => refreshSessions().catch(() => {}));
+  api.on('scheduled:open', ({ sessionId }) => openSession(sessionId).catch(() => {}));
   api.on('mcp:status', (s) => { state.mcp = s; });
   api.on('localnet', (ev) => showLocalNetworkDialog(ev));
   api.mcp.status().then((s) => { state.mcp = s; }).catch(() => {});
@@ -380,6 +393,7 @@ function sessionItem(s) {
     h('div.s-main', h('div.s-title', s.title || 'Untitled')),
     wait ? h('span.s-badge', 'Approve') : null,
     s.pinned && !run && !wait ? h('span.pinned-icon', { title: 'Pinned' }, icon('pin')) : null,
+    s.scheduledTaskId && !s.pinned && !run && !wait ? h('span.pinned-icon', { title: 'Started by a scheduled task' }, icon('clock')) : null,
     s.updatedAt && !run && !wait ? h('span.s-time', shortTime(s.updatedAt)) : null,
     h('div.s-actions',
       h('button.btn.btn-icon', { title: 'More', on: { click: (e) => { e.stopPropagation(); sessionMenu(e.currentTarget, s); } } }, icon('more')),
@@ -766,61 +780,80 @@ async function setMode(mode) {
 }
 
 // ------------------------------------------------------------------ inspector
+/** A side-panel section: a heading with optional meta text and actions on the right. */
+function inspSection(title, { meta, actions, cls = '' } = {}, ...body) {
+  return h('section.insp-section' + cls,
+    h('div.insp-head', h('h3', title), meta != null && meta !== '' ? h('span.insp-meta', meta) : null, actions ? h('div.insp-actions', actions) : null),
+    ...body);
+}
+
 function renderInspector() {
   renderTaskDock();
   const s = state.current;
   const box = el.inspector;
   box.textContent = '';
   if (!s) return;
-  // Todos
+  // Tasks
   const todos = s.todos || [];
   const done = todos.filter((t) => t.status === 'completed').length;
   const counted = todos.filter((t) => t.status !== 'cancelled').length;
-  add(box, h('div.insp-section',
-    h('h3', 'Tasks', todos.length ? h('span', { style: { textTransform: 'none', letterSpacing: 0 }, title: `${done} of ${counted} done${counted < todos.length ? `, ${todos.length - counted} cancelled` : ''}` }, `${done}/${counted}`) : null),
-    todos.length ? todos.map((t) => h(`div.todo.${['completed', 'in_progress', 'cancelled'].includes(t.status) ? t.status : 'pending'}`, { title: t.status === 'cancelled' ? 'Cancelled' : '' }, h('span.box', t.status === 'completed' ? icon('check') : t.status === 'cancelled' ? icon('x') : null), h('span', t.content))) : h('div.insp-empty', 'The agent will track its plan here.'),
-  ));
-  // Changes
+  add(box, inspSection('Tasks', { meta: todos.length ? `${done} of ${counted}` : '' },
+    todos.length ? h('div.insp-progress', { title: `${done} of ${counted} done${counted < todos.length ? `, ${todos.length - counted} cancelled` : ''}` }, h('i', { style: { width: `${counted ? (done / counted) * 100 : 0}%` } })) : null,
+    todos.length ? h('div.insp-todos', todos.map((t) => h(`div.todo.${['completed', 'in_progress', 'cancelled'].includes(t.status) ? t.status : 'pending'}`, { title: t.status === 'cancelled' ? 'Cancelled' : '' }, h('span.box', t.status === 'completed' ? icon('check') : t.status === 'cancelled' ? icon('x') : null), h('span', t.content))))
+      : h('div.insp-empty', 'The agent will track its plan here.')));
+  // Changed files
   const changes = s.changesSummary || [];
   const rel = (p) => (p.startsWith(s.cwd + '/') ? p.slice(s.cwd.length + 1) : p);
-  add(box, h('div.insp-section',
-    h('h3', 'Changed files', changes.some((c) => c.revertible) ? h('button.btn.btn-sm.btn-ghost', { title: 'Restore all files to their state before this session changed them', on: { click: () => revert() } }, icon('undo'), 'Revert all') : null),
-    changes.length ? changes.map((c) => h('div.change',
-      h('span.path', { title: c.path, on: { click: () => api.shell.openPath(c.path) } }, '‎' + rel(c.path)),
-      h('button.stat', { title: 'Show the diff', on: { click: () => showFileDiff(c.path) } }, c.created ? h('span.add', 'new ') : null, h('span.add', `+${c.added}`), ' ', h('span.del', `-${c.removed}`)),
-      c.revertible ? h('button.btn.btn-icon', { title: 'Revert this file', on: { click: () => revert([c.path]) } }, icon('undo')) : null,
-    )) : h('div.insp-empty', 'No files changed yet.'),
-  ));
+  const added = changes.reduce((n, c) => n + (c.added || 0), 0);
+  const removed = changes.reduce((n, c) => n + (c.removed || 0), 0);
+  add(box, inspSection('Changes', {
+    meta: changes.length ? h('span.stat', `${changes.length} file${changes.length === 1 ? '' : 's'} `, h('span.add', `+${added}`), ' ', h('span.del', `-${removed}`)) : '',
+    actions: changes.some((c) => c.revertible) ? h('button.btn.btn-icon.insp-btn', { title: 'Revert all: restore every file to its state before this session changed it', 'aria-label': 'Revert all', on: { click: () => revert() } }, icon('undo')) : null,
+  },
+  changes.length ? h('div.insp-files', changes.map((c) => {
+    const r = rel(c.path);
+    const name = basename(r);
+    const dir = r.slice(0, r.length - name.length).replace(/\/$/, '');
+    return h('div.change',
+      icon('file', 'change-icon'),
+      h('span.path', { title: `${c.path}\nClick to open`, on: { click: () => api.shell.openPath(c.path) } }, h('span.change-name', name), dir ? h('span.change-dir', dir) : null),
+      c.created ? h('span.change-new', 'new') : null,
+      h('button.stat', { title: 'Show the diff', on: { click: () => showFileDiff(c.path) } }, h('span.add', `+${c.added}`), ' ', h('span.del', `-${c.removed}`)),
+      c.revertible ? h('button.btn.btn-icon', { title: 'Revert this file', on: { click: () => revert([c.path]) } }, icon('undo')) : null);
+  })) : h('div.insp-empty', 'No files changed yet.')));
   const bg = jobsSection(s);
   if (bg) add(box, bg);
   // Context
   const win = s.contextWindow || state.config.contextWindow || 128000;
   const used = s.contextTokens || 0;
   const pct = Math.min(100, (used / win) * 100);
-  add(box, h('div.insp-section',
-    h('h3', 'Context', h('span', { style: { display: 'flex', gap: '2px' } },
-      h('button.btn.btn-sm.btn-ghost.ctx-refresh', { title: 'Check the model’s context window again', on: { click: async (e) => { const b = e.currentTarget; b.classList.add('spinning'); await refreshContextWindow({ fresh: true }); b.classList.remove('spinning'); } } }, icon('rewind')),
+  add(box, inspSection('Context', {
+    meta: `${pct < 1 && used ? '<1' : pct.toFixed(0)}%`,
+    actions: [
+      h('button.btn.btn-icon.insp-btn.ctx-refresh', { title: 'Check the model’s context window again', 'aria-label': 'Check context window again', on: { click: async (e) => { const b = e.currentTarget; b.classList.add('spinning'); await refreshContextWindow({ fresh: true }); b.classList.remove('spinning'); } } }, icon('rewind')),
       h('button.btn.btn-sm.btn-ghost', { on: { click: (e) => showContext(e.currentTarget) } }, 'Details'),
-      h('button.btn.btn-sm.btn-ghost', { on: { click: () => runCommand('/compact') }, disabled: !s.messages.length }, 'Compact'))),
-    h('div', { style: { fontSize: '12.5px', display: 'flex', justifyContent: 'space-between' } }, h('span', `${fmtTokens(used)} / ${fmtTokens(win)} tokens`), h('span', { style: { color: 'var(--text-3)' } }, `${pct.toFixed(0)}%`)),
-    ctxBar(s, win, pct),
-    h('div.insp-empty', { style: { fontSize: '11.5px' } }, `${CTX_SOURCES[s.contextSource] || 'Detecting window size…'} · ${state.config.autoCompact !== false ? `auto-compacts at ${Math.round((state.config.compactThreshold || 0.85) * 100)}%` : 'auto-compact off'}`),
-  ));
+      h('button.btn.btn-sm.btn-ghost', { on: { click: () => runCommand('/compact') }, disabled: !s.messages.length }, 'Compact')],
+  },
+  h('div.ctx-figure', h('b', fmtTokens(used)), h('span', ` of ${fmtTokens(win)} tokens`)),
+  ctxBar(s, win, pct),
+  h('div.insp-note', `${CTX_SOURCES[s.contextSource] || 'Detecting window size…'} · ${state.config.autoCompact !== false ? `auto-compacts at ${Math.round((state.config.compactThreshold || 0.85) * 100)}%` : 'auto-compact off'}`)));
   // Usage
   const u = s.usage || {};
-  add(box, h('div.insp-section', h('h3', 'Session usage'),
-    h('dl.kv', h('dt', 'Input tokens'), h('dd', fmtTokens(u.input)), h('dt', 'Cached input'), h('dd', fmtTokens(u.cached)), h('dt', 'Output tokens'), h('dd', fmtTokens(u.output)), h('dt', 'Requests'), h('dd', String(u.requests || 0)))));
+  const tile = (label, value) => h('div.stat-tile', h('span.st-value', value), h('span.st-label', label));
+  add(box, inspSection('Usage', {},
+    h('div.stat-tiles', tile('Input', fmtTokens(u.input)), tile('Cached', fmtTokens(u.cached)), tile('Output', fmtTokens(u.output)), tile('Requests', String(u.requests || 0)))));
   // Rules
   const rules = s.rules || [];
   if (rules.length) {
-    add(box, h('div.insp-section', h('h3', 'Allowed this session'),
+    add(box, inspSection('Allowed this session', { meta: String(rules.length) },
       rules.map((r) => h('div.rule', h('span', r.prefix ? `${r.tool}: ${r.prefix} *` : r.tool)))));
   }
-  add(box, h('div.insp-section', h('h3', 'Workspace'),
-    h('div', { style: { fontSize: '12px', fontFamily: 'var(--mono)', wordBreak: 'break-all', color: 'var(--text-2)', marginBottom: '8px' } }, s.cwd),
-    h('div', { style: { display: 'flex', gap: '6px' } },
-      h('button.btn.btn-sm', { on: { click: () => api.shell.openPath(s.cwd) } }, 'Open folder'),
-      h('button.btn.btn-sm', { on: { click: () => runCommand('/export') }, disabled: !s.messages.length }, 'Export'))));
+  // Workspace
+  add(box, inspSection('Workspace', {},
+    h('div.ws-row', { title: s.cwd }, icon('folder'), h('div.ws-text', h('span.ws-name', basename(s.cwd)), h('span.ws-path', '\u200e' + (state.info?.home && s.cwd.startsWith(state.info.home + '/') ? '~' + s.cwd.slice(state.info.home.length) : s.cwd)))),
+    h('div.ws-actions',
+      h('button.btn.btn-sm', { on: { click: () => api.shell.openPath(s.cwd) } }, icon('folder'), 'Open folder'),
+      h('button.btn.btn-sm', { on: { click: () => runCommand('/export') }, disabled: !s.messages.length }, icon('file'), 'Export'))));
 }
 
 /**
@@ -1217,8 +1250,7 @@ function jobsSection(s) {
   const jobs = s.jobs || [];
   if (!jobs.length) return null;
   const running = jobs.filter((j) => j.status === 'running').length;
-  return h('div.insp-section.bg-section',
-    h('h3', 'Background', h('span', { style: { textTransform: 'none', letterSpacing: 0 } }, running ? `${running} running` : '')),
+  return inspSection('Background tasks', { meta: running ? `${running} running` : '', cls: '.bg-section' },
     [...jobs].reverse().map((j) => h(`div.job.${j.status}`,
       h('div.job-head',
         h('span.job-icon', j.status === 'running' ? h('span.spinner') : icon(j.status === 'done' ? 'check' : 'x')),
@@ -1478,6 +1510,9 @@ async function runCommand(text) {
       await stopJobs(pick.map((j) => j.id));
       return true;
     }
+    case '/schedule':
+      showScheduled(rest ? { prompt: rest } : null);
+      return true;
     case '/init':
       state.running.set(s.id, { status: 'Thinking…', startedAt: Date.now() });
       renderStatus();
@@ -1967,7 +2002,7 @@ function renderConnectorChips() {
     add(el.connectorChips, h('span.connector-chip' + (ok ? '' : '.off'), {
       title: ok ? `${c.name} is added to this conversation${c.email ? ` (${c.email})` : ''}` : `${c.name} is not connected. Click to set it up.`,
       on: { click: (e) => { if (!e.target.closest('.cc-x') && !ok) showSettings('connectors'); } },
-    }, icon(id === 'gmail' ? 'mail' : 'plug'), h('span', ok ? c.name : `${c.name} · not connected`),
+    }, icon(id === 'gmail' ? 'mail' : id === 'github' ? 'branch' : 'plug'), h('span', ok ? c.name : `${c.name} · not connected`),
     h('button.cc-x', { title: `Remove ${c.name} from this conversation`, on: { click: () => setConnector(id, false) } }, '×')));
   }
 }
@@ -2117,6 +2152,8 @@ function showPalette() {
     { label: 'New session', sub: '⌘N', run: () => newSession() },
     { label: 'Open folder as project…', sub: '⌘O', run: () => pickWorkspace() },
     { label: 'Settings', sub: '⌘,', run: () => showSettings() },
+    { label: 'Scheduled tasks', sub: '/schedule', run: () => showScheduled() },
+    ...(el.input.value.trim() ? [{ label: 'Schedule this prompt…', run: () => showScheduled({ prompt: el.input.value.trim() }) }] : []),
     { label: 'Compact conversation', run: () => runCommand('/compact') },
     { label: 'Rename session', sub: '/rename', run: () => renameSession(state.current?.id) },
     { label: 'Background tasks', sub: '/tasks', run: () => openTaskView() },
@@ -2190,6 +2227,30 @@ function toggle(which) {
   api.config.update({ [which === 'sidebar' ? 'hideSidebar' : 'hideInspector']: el.app.classList.contains(cls) }).catch(() => {});
 }
 
+/** The scheduled tasks list, or the editor prefilled with `draft` ({ prompt, name, schedule }). */
+function showScheduled(draft) {
+  openScheduled({
+    api, toast, draft,
+    getConfig: () => state.config,
+    getProjects: () => state.projects || [],
+    projectId: projectOf(state.current)?.id,
+    openSession: (id) => openSession(id).catch((e) => toast(e.message, true)),
+    modes: MODES, efforts: EFFORTS,
+  });
+}
+
+/** A file link was clicked: view it at the line, or (⌘/Ctrl-click) open it in the user's editor. */
+function onFileLink(e) {
+  const a = e.target.closest?.('a.file-link');
+  if (!a) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const cwd = state.current?.cwd;
+  const path = a.dataset.file, line = a.dataset.line ? +a.dataset.line : null, end = a.dataset.end ? +a.dataset.end : null;
+  if ((e.metaKey || e.ctrlKey) && !api.isWeb) { api.files.open(cwd, path, line).catch((err) => toast(err.message, true)); return; }
+  showFile({ api, toast, cwd, path, line, end, editor: state.config?.editor || 'system', isWeb: !!api.isWeb, isMac: state.info?.platform === 'darwin' });
+}
+
 function onMenu(name) {
   ({
     'new-session': () => newSession(),
@@ -2205,6 +2266,8 @@ function onMenu(name) {
 function bindUi() {
   $('#new-session').addEventListener('click', () => newSession());
   $('#open-settings').addEventListener('click', () => showSettings());
+  $('#open-scheduled').addEventListener('click', () => showScheduled());
+  document.addEventListener('click', onFileLink, true);
   $('#toggle-sidebar').addEventListener('click', () => toggle('sidebar'));
   $('#toggle-inspector').addEventListener('click', () => toggle('inspector'));
   el.viewBtn.addEventListener('click', openViewMenu);

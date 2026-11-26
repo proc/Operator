@@ -21,6 +21,9 @@ marked.use({
     },
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
+      // [app.js:42](src/app.js:42): a file in the project, opened in Operator's file viewer.
+      const f = parseFileHref(href);
+      if (f) return fileLinkHtml(f, text);
       const safe = /^(https?:|mailto:)/i.test(href || '') ? href : '#';
       return `<a href="${escapeHtml(safe)}" target="_blank" rel="noreferrer"${title ? ` title="${escapeHtml(title)}"` : ''}>${text}</a>`;
     },
@@ -33,6 +36,26 @@ marked.use({
     },
   },
 });
+
+/**
+ * A link target that is a file: a relative or absolute path, ~/…, or file://…, optionally with a
+ * line (":42", ":42-50", "#L42", "#L42-L50"). Returns { path, line, end } or null (web links, anchors).
+ */
+export function parseFileHref(href) {
+  let s = String(href || '').trim();
+  if (!s || s.startsWith('#') || /^(?!file:)[a-z][a-z0-9+.-]*:/i.test(s) && !/^[A-Za-z]:[\\/]/.test(s)) return null;
+  try { s = decodeURI(s); } catch {}
+  let line = null, end = null, m;
+  if ((m = s.match(/#L(\d+)(?:-L?(\d+))?$/))) { line = +m[1]; end = m[2] ? +m[2] : null; s = s.slice(0, m.index); }
+  else if ((m = s.match(/:(\d+)(?:[-:](\d+))?$/)) && !/^[A-Za-z]$/.test(s.slice(0, m.index))) { line = +m[1]; end = m[2] && +m[2] > +m[1] ? +m[2] : null; s = s.slice(0, m.index); }
+  if (!s || /[<>"|?*\u0000]/.test(s.replace(/^[A-Za-z]:/, ''))) return null;
+  return { path: s, line, end };
+}
+
+export function fileLinkHtml({ path, line, end }, inner) {
+  const loc = line ? `:${line}${end ? `-${end}` : ''}` : '';
+  return `<a class="file-link" href="#" data-file="${escapeHtml(path)}"${line ? ` data-line="${line}"` : ''}${end ? ` data-end="${end}"` : ''} title="${escapeHtml(path + loc)} — click to view, ⌘-click to open in your editor">${inner}</a>`;
+}
 
 const cache = new Map();
 

@@ -44,6 +44,7 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     ['voice', 'Voice', 'mic'],
     ['appearance', 'Appearance', 'gear'],
     ['storage', 'Storage', 'folder'],
+    ...(api.isWeb ? [] : [['web', 'Web access', 'globe']]), // set up at the computer itself
   ];
   function renderNav() {
     nav.textContent = '';
@@ -235,6 +236,14 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
       inline('Follow up on background work', 'When a background task or command finishes while Operator is idle, let it pick up the result right away', toggle('backgroundResume')),
       inline('Generate session titles', 'Uses one short model call after the first reply', toggle('generateTitles')),
       inline('Summary and next steps', 'After a task that used tools, show what changed and suggested follow-ups (one short model call)', toggle('recap')),
+      inline('Open files in', 'Where file links in replies open with ⌘-click (or “Open” in the file viewer)', (() => {
+        const sel = h('select.select', [['system', 'The file’s default app'], ['vscode', 'Visual Studio Code'], ['cursor', 'Cursor'], ['zed', 'Zed'], ['sublime', 'Sublime Text'], ['webstorm', 'WebStorm'], ['custom', 'Custom command…']].map(([v, l]) => h('option', { value: v }, l)));
+        sel.value = draft.editor || 'system';
+        const cmd = h('input.input.mono', { placeholder: 'e.g. nvim-qt +{line} {file}', value: draft.editorCommand || '', spellcheck: false, style: { marginTop: '6px', display: sel.value === 'custom' ? '' : 'none' } });
+        sel.addEventListener('change', () => { draft.editor = sel.value; cmd.style.display = sel.value === 'custom' ? '' : 'none'; });
+        cmd.addEventListener('input', () => (draft.editorCommand = cmd.value));
+        return h('div.editor-pick', sel, cmd);
+      })()),
       inline('Prompt suggestions', 'Suggest your likely next message in the message box; press Tab to use it', toggle('promptSuggestions')),
     );
   }
@@ -259,8 +268,78 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     const draw = async () => {
       const list = await api.connectors.list().catch(() => []);
       const g = list.find((c) => c.id === 'gmail');
-      if (!g) return;
-      fill(box, gmailCard(g));
+      const gh = list.find((c) => c.id === 'github');
+      fill(box, g ? gmailCard(g) : null, gh ? githubCard(gh) : null);
+    };
+    const githubCard = (g) => {
+      const status = h('div.conn-status');
+      const fail = (e) => { status.className = 'conn-status err'; status.textContent = e.message; };
+      const connected = async (r) => { toast(`GitHub connected as @${r.login}`); onConnectorsChanged?.(); await draw(); };
+      const via = { oauth: 'GitHub sign-in', token: 'a personal access token', gh: 'the GitHub CLI' }[g.source] || '';
+      const head = h('div.conn-head', h('span.conn-icon', icon('branch')),
+        h('div.conn-title', h('b', 'GitHub'), h('small', g.connected ? `Connected as @${g.login}${via ? ` · via ${via}` : ''}` : 'Issues, pull requests, reviews and CI checks')),
+        g.connected ? h('span.conn-badge', 'Connected') : null);
+
+      // GitHub sign-in: show the code, open github.com/login/device, wait for the user.
+      const codeBox = h('div.gh-code.hidden');
+      const signIn = async (btn) => {
+        btn.disabled = true; status.className = 'conn-status'; status.textContent = '';
+        let start;
+        try { start = await api.connectors.githubStart(); } catch (e) { btn.disabled = false; return fail(e); }
+        fill(codeBox,
+          h('div.gh-code-label', 'Enter this code on GitHub:'),
+          h('div.gh-code-row', h('code.gh-code-value', start.userCode),
+            h('button.btn.btn-sm', { on: { click: () => { navigator.clipboard.writeText(start.userCode); toast('Code copied'); } } }, icon('copy'), 'Copy'),
+            h('button.btn.btn-sm.btn-primary', { on: { click: () => api.shell.openExternal(start.verificationUri) } }, 'Open GitHub'),
+            h('button.btn.btn-sm.btn-ghost', { on: { click: () => { api.connectors.githubCancel(); codeBox.classList.add('hidden'); btn.disabled = false; } } }, 'Cancel')),
+          h('div.gh-code-wait', h('span.sched-spin'), 'Waiting for you to approve on GitHub…'));
+        codeBox.classList.remove('hidden');
+        navigator.clipboard.writeText(start.userCode).catch(() => {});
+        api.shell.openExternal(start.verificationUri).catch(() => {});
+        try { await connected(await api.connectors.githubFinish()); }
+        catch (e) { codeBox.classList.add('hidden'); btn.disabled = false; if (!/cancelled/i.test(e.message)) fail(e); }
+      };
+
+      const token = h('input.input.mono', { type: 'password', placeholder: 'github_pat_… or ghp_…', spellcheck: false, autocomplete: 'off' });
+      const saveToken = h('button.btn.btn-sm', 'Connect');
+      saveToken.addEventListener('click', async () => {
+        saveToken.disabled = true;
+        try { await connected(await api.connectors.githubToken(token.value)); } catch (e) { fail(e); saveToken.disabled = false; }
+      });
+      const tokenSetup = h('details.conn-setup', { open: !g.connected && !g.signIn && !g.gh },
+        h('summary', 'Use a personal access token'),
+        h('ol.conn-steps',
+          h('li', 'On GitHub, open ', h('b', 'Settings → Developer settings → Personal access tokens'), '.'),
+          h('li', 'Create a fine-grained token for the repositories you want, with read and write access to ', h('b', 'Contents, Issues, Pull requests'), ' and read access to ', h('b', 'Actions, Checks, Metadata'), '.'),
+          h('li', 'Paste it here.')),
+        h('div.web-pw', token, saveToken),
+        h('div.help', 'Stored encrypted with your system keychain.'));
+
+      let main;
+      if (g.connected) {
+        main = h('div.conn-actions',
+          h('button.btn.btn-sm.btn-danger', { on: { click: async () => {
+            if (!confirm(`Disconnect GitHub (@${g.login})?${g.source === 'oauth' ? '\n\nTo revoke Operator’s access completely, also remove it under GitHub → Settings → Applications.' : g.source === 'token' ? '\n\nThe token is removed from Operator; you can delete it on GitHub too.' : ''}`)) return;
+            await api.connectors.githubDisconnect().catch((e) => toast(e.message, true));
+            onConnectorsChanged?.(); await draw();
+          } } }, 'Disconnect'));
+      } else {
+        const signBtn = g.signIn ? h('button.btn.btn-sm.btn-primary', icon('branch'), 'Sign in with GitHub') : null;
+        signBtn?.addEventListener('click', () => signIn(signBtn));
+        const ghBtn = g.gh ? h('button.btn.btn-sm', 'Use my GitHub CLI account') : null;
+        ghBtn?.addEventListener('click', async () => { ghBtn.disabled = true; try { await connected(await api.connectors.githubUseGh()); } catch (e) { fail(e); ghBtn.disabled = false; } });
+        main = h('div',
+          signBtn || ghBtn ? h('div.conn-actions', signBtn, ghBtn) : null,
+          g.gh ? h('div.conn-note', 'The GitHub CLI option uses the account you signed in to with ', h('code', 'gh auth login'), '. Operator asks gh for it each time and doesn’t keep a copy.') : null,
+          !g.signIn && !g.gh ? h('div.conn-note', 'Connect with a personal access token below.') : null,
+          codeBox);
+      }
+      return h('div.conn-card',
+        head,
+        h('div.conn-scope', 'The agent can read repositories, issues, pull requests and CI checks. Everything it posts (issues, comments, pull requests, reviews, merges) is shown to you for approval first, in every permission mode. Add GitHub to a conversation from the + menu or by typing @github.'),
+        main,
+        status,
+        g.connected ? null : tokenSetup);
     };
     const gmailCard = (g) => {
       const status = h('div.conn-status');
@@ -656,12 +735,140 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     );
   }
 
+  // Web access: sign in from a browser, here or anywhere the computer can be reached.
+  async function renderWeb() {
+    const box = h('div', h('div.insp-empty', 'Loading…'));
+    add(content, box);
+    let st;
+    try { st = await api.web.status(); } catch (e) { box.textContent = e.message; return; }
+    if (tab !== 'web') return;
+    box.textContent = '';
+    const act = (fn, done) => async (e) => {
+      const btn = e?.currentTarget; if (btn) btn.disabled = true;
+      try { await fn(); if (done) toast(done); } catch (err) { toast(err.message, true); }
+      if (tab === 'web') render();
+    };
+
+    const on = h('input.toggle', { type: 'checkbox', checked: st.enabled, disabled: !st.hasPassword && !st.enabled });
+    on.addEventListener('change', act(() => api.web.update({ enabled: on.checked }), null));
+    const state = st.enabled
+      ? (st.running ? h('span.web-state.on', 'On') : h('span.web-state.err', st.error || 'Not running'))
+      : h('span.web-state', 'Off');
+
+    const pw = h('input.input', { type: 'password', placeholder: st.hasPassword ? 'New password' : 'At least 10 characters', autocomplete: 'new-password' });
+    const pw2 = h('input.input', { type: 'password', placeholder: 'Type it again', autocomplete: 'new-password' });
+    const setPw = h('button.btn.btn-sm', st.hasPassword ? 'Change password' : 'Set password');
+    setPw.addEventListener('click', act(async () => {
+      if (pw.value !== pw2.value) throw new Error('The passwords don’t match');
+      await api.web.setPassword(pw.value);
+    }, st.hasPassword ? 'Password changed · every browser was signed out' : 'Password set'));
+
+    const port = h('input.input.mono', { type: 'number', min: 1024, max: 65535, value: st.port, style: { width: '110px' } });
+    port.addEventListener('change', act(() => api.web.update({ port: port.value })));
+    const lan = h('input.toggle', { type: 'checkbox', checked: st.lan });
+    lan.addEventListener('change', act(() => api.web.update({ lan: lan.checked })));
+    const cert = h('input.input.mono', { placeholder: '/path/to/cert.pem', value: st.tlsCert || '', spellcheck: false });
+    const key = h('input.input.mono', { placeholder: '/path/to/key.pem', value: st.tlsKey || '', spellcheck: false });
+    const saveTls = h('button.btn.btn-sm', 'Use certificate');
+    saveTls.addEventListener('click', act(() => api.web.update({ tlsCert: cert.value, tlsKey: key.value }), cert.value ? 'HTTPS on' : 'HTTPS off'));
+
+    // Tailscale: an HTTPS address for your devices or the internet, no router setup.
+    const tsBox = h('div.ts-box', h('div.ts-head', h('strong', 'Tailscale'), h('span.ts-sub', 'Checking…')));
+    (async () => {
+      let ts;
+      try { ts = await api.web.tailscale(); } catch (e) { ts = { installed: false, error: e.message }; }
+      if (tab !== 'web') return;
+      renderTailscale(tsBox, ts, st);
+    })();
+
+    const urls = st.urls.length
+      ? h('div.web-urls', st.urls.map((u) => h('div.web-url', h('code', u),
+        h('button.btn.btn-sm.btn-ghost', { on: { click: () => { navigator.clipboard.writeText(u); toast('Copied'); } } }, icon('copy'), 'Copy'))))
+      : null;
+
+    add(box,
+      h('div.web-warn', icon('lock'), h('div',
+        h('strong', 'Anyone who signs in has full control of Operator on this computer.'),
+        ' They can chat with the agent, approve commands and edit files, just as if they were sitting here. Use a long, unique password.')),
+      inline(h('span', 'Web access ', state), st.hasPassword ? 'Use Operator from a browser' : 'Set a password first', on),
+      urls,
+      st.enabled && st.running ? inline('Signed-in browsers', `${st.signedIn} signed in · ${st.connected} connected now`,
+        h('button.btn.btn-sm', { disabled: !st.signedIn, on: { click: act(() => api.web.signOutAll(), 'Every browser was signed out') } }, 'Sign out all')) : null,
+      h('h3.web-h', 'Password'),
+      h('div.web-pw', pw, pw2, setPw),
+      h('div.help', 'Changing the password signs out every browser.'),
+      h('h3.web-h', 'Connection'),
+      inline('Port', null, port),
+      tsBox,
+      inline('Allow other devices', 'Listen on this computer’s network addresses, not just on this computer. Leave off when using a tunnel.', lan),
+      h('div.help.web-help',
+        h('strong', 'Not using Tailscale? '), 'Any tunnel that gives you an HTTPS address works, such as ',
+        h('code', `cloudflared tunnel --url http://localhost:${st.port}`),
+        '. Don’t forward the port on your router without a certificate: the password would travel unencrypted.'),
+      h('h3.web-h', 'HTTPS certificate (optional)'),
+      h('div.web-pw', cert, key, saveTls),
+      h('div.help', 'Only needed when browsers connect directly instead of through a tunnel. Leave both empty for plain HTTP.'),
+    );
+  }
+
+  function renderTailscale(box, ts, st) {
+    box.textContent = '';
+    box.classList.remove('busy');
+    const open = (u) => api.shell.openExternal(u);
+    const head = (sub) => h('div.ts-head', h('strong', 'Tailscale'), sub ? h('span.ts-sub', sub) : null);
+    if (!ts.installed) {
+      add(box, head('Not installed'),
+        h('div.help', 'Tailscale gives Operator an HTTPS address, for just your own devices or for anyone on the internet, with no ports to open on your router. It’s free for personal use.'),
+        h('div.ts-actions', h('button.btn.btn-sm', { on: { click: () => open('https://tailscale.com/download/mac') } }, 'Get Tailscale'),
+          h('button.btn.btn-sm.btn-ghost', { on: { click: () => render() } }, 'Check again')));
+      return;
+    }
+    if (!ts.running) {
+      add(box, head(ts.state === 'NeedsLogin' ? 'Signed out' : ts.state === 'Stopped' ? 'Not connected' : ts.state || 'Not running'),
+        h('div.help', ts.state === 'NeedsLogin' ? 'Sign in to Tailscale, then come back here.' : 'Connect Tailscale from its menu bar icon, then come back here.'),
+        h('div.ts-actions', ts.loginUrl ? h('button.btn.btn-sm', { on: { click: () => open(ts.loginUrl) } }, 'Sign in to Tailscale') : null,
+          h('button.btn.btn-sm.btn-ghost', { on: { click: () => render() } }, 'Check again')));
+      return;
+    }
+    const mode = ts.mode || 'off';
+    const choose = async (next) => {
+      if (next === mode) return;
+      if (next === 'funnel' && !confirm('Share Operator on the internet?\n\nAnyone with the address can reach the sign-in page. The web access password is all that stands between them and full control of this computer.')) return;
+      box.classList.add('busy');
+      try { const r = await api.web.setTailscale(next); renderTailscale(box, r, st); if (r.result?.ok) toast(next === 'off' ? 'Stopped sharing through Tailscale' : 'Shared through Tailscale'); }
+      catch (e) { toast(e.message, true); box.classList.remove('busy'); }
+    };
+    const retry = async () => {
+      box.classList.add('busy');
+      try { renderTailscale(box, await api.web.setTailscale(mode), st); } catch (e) { toast(e.message, true); box.classList.remove('busy'); }
+    };
+    const opt = (id, title, sub) => h('button.ts-opt' + (mode === id ? '.on' : ''), { disabled: !st.enabled && id !== 'off', on: { click: () => choose(id) } }, h('strong', title), h('span', sub));
+    const res = ts.result || {};
+    add(box, head(ts.dnsName || 'Connected'),
+      h('div.ts-opts',
+        opt('off', 'Off', 'Not shared through Tailscale'),
+        opt('serve', 'Your devices', 'Private: only devices signed in to your Tailscale'),
+        opt('funnel', 'Internet', 'Public HTTPS address (Tailscale Funnel)')),
+      !st.enabled ? h('div.help', 'Turn on web access above to share it.') : null,
+      ts.url && mode !== 'off' ? h('div.web-url', h('code', ts.url),
+        h('div.ts-actions', h('button.btn.btn-sm.btn-ghost', { on: { click: () => { navigator.clipboard.writeText(ts.url); toast('Copied'); } } }, icon('copy'), 'Copy'),
+          h('button.btn.btn-sm.btn-ghost', { on: { click: () => open(ts.url) } }, icon('globe'), 'Open'))) : null,
+      mode !== 'off' && res.approveUrl ? h('div.ts-note',
+        h('div', res.needs === 'funnel' ? 'Tailscale needs you to allow Funnel for your tailnet (once).' : 'Tailscale needs you to turn on HTTPS certificates for your tailnet (once).'),
+        h('div.ts-actions', h('button.btn.btn-sm.btn-primary', { on: { click: () => open(res.approveUrl) } }, 'Allow in Tailscale'),
+          h('button.btn.btn-sm', { on: { click: () => retry() } }, 'Try again'))) : null,
+      mode !== 'off' && res.error ? h('div.ts-note.err', res.error) : null,
+      mode === 'funnel' && ts.url ? h('div.help', 'Anyone with this address can reach the sign-in page. Keep the password long.') : null,
+      mode === 'serve' && ts.url ? h('div.help', 'Open it on any device signed in to your Tailscale. It isn’t reachable from the internet.') : null,
+    );
+  }
+
   let renderedTab = null;
   function render() {
     // Re-rendering the same tab keeps its scroll position.
     const keep = renderedTab === tab ? content.scrollTop : 0;
     content.textContent = '';
-    ({ voice: renderVoice, storage: renderStorage, providers: renderProviders, general: renderGeneral, instructions: renderInstructions, mcp: renderMcp, connectors: renderConnectors, appearance: renderAppearance })[tab]();
+    ({ voice: renderVoice, storage: renderStorage, providers: renderProviders, general: renderGeneral, instructions: renderInstructions, mcp: renderMcp, connectors: renderConnectors, appearance: renderAppearance, web: renderWeb })[tab]();
     renderedTab = tab;
     content.scrollTop = keep;
   }

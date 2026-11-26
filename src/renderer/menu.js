@@ -101,3 +101,31 @@ export function openMenu(anchor, o) {
 }
 
 export function menuIsOpen() { return !!open; }
+
+/**
+ * Open a custom popover (built by the caller) with the same lifecycle as a menu: one at a time,
+ * closes on outside click, and menuIsOpen()/closeMenu() see it. `onKey` gets keydown first.
+ */
+export function openPopover(anchor, el, { onKey, onClose, width, alignLeft } = {}) {
+  const reopen = open?.anchor === anchor;
+  closeMenu();
+  if (reopen) return null;
+  if (width) el.style.width = width + 'px';
+  const key = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); return; } onKey?.(e); };
+  const onDown = (e) => { if (!el.contains(e.target) && !anchor.contains(e.target)) closeMenu(); };
+  document.addEventListener('keydown', key, true);
+  document.addEventListener('mousedown', onDown, true);
+  open = { el, anchor, onKey: key, onDown, onClose };
+  anchor.classList.add('open');
+  add(document.body, el);
+  const place = () => {
+    const r = anchor.getBoundingClientRect();
+    const w = el.offsetWidth;
+    el.style.left = Math.max(8, Math.min(alignLeft ? r.left : r.right - w, window.innerWidth - w - 8)) + 'px';
+    const below = r.top < 300 && window.innerHeight - r.bottom > r.top;
+    if (below) { el.style.top = r.bottom + 6 + 'px'; el.style.bottom = ''; el.style.maxHeight = Math.max(240, window.innerHeight - r.bottom - 16) + 'px'; }
+    else { el.style.bottom = window.innerHeight - r.top + 6 + 'px'; el.style.top = ''; el.style.maxHeight = Math.max(240, Math.min(560, r.top - 16)) + 'px'; }
+  };
+  place();
+  return { place, close: closeMenu };
+}

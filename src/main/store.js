@@ -122,10 +122,10 @@ class SessionStore {
         const id = f.slice(0, -5);
         const s = this.cache.get(id) || JSON.parse(await fsp.readFile(path.join(this.dir, f), 'utf8'));
         if (!s.messages?.length && !this.cache.has(id)) return;
-        out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, messageCount: s.messages.length });
+        out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, messageCount: s.messages.length, scheduledTaskId: s.scheduledTaskId });
       } catch {}
     }));
-    for (const s of this.cache.values()) if (!out.find((x) => x.id === s.id) && s.messages.length) out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned });
+    for (const s of this.cache.values()) if (!out.find((x) => x.id === s.id) && s.messages.length) out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, scheduledTaskId: s.scheduledTaskId });
     return out.sort((a, b) => (b.pinned - a.pinned) || b.updatedAt - a.updatedAt);
   }
   async load(id) {
