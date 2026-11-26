@@ -269,8 +269,44 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
       const list = await api.connectors.list().catch(() => []);
       const g = list.find((c) => c.id === 'gmail');
       const gh = list.find((c) => c.id === 'github');
-      fill(box, g ? gmailCard(g) : null, gh ? githubCard(gh) : null);
+      const gc = list.find((c) => c.id === 'gcal');
+      fill(box, g ? gmailCard(g) : null, gc ? calendarCard(gc, g) : null, gh ? githubCard(gh) : null);
     };
+    // Google Calendar: the same Google sign-in as Gmail, its own connection.
+    const calendarCard = (c, gmail) => {
+      const status = h('div.conn-status');
+      const cancel = h('button.btn.btn-sm.hidden', { on: { click: () => api.connectors.gcalCancel() } }, 'Cancel');
+      const signIn = async (btn) => {
+        btn.disabled = true; cancel.classList.remove('hidden');
+        status.className = 'conn-status'; status.textContent = 'Finish signing in to Google in your browser…';
+        try { const r = await api.connectors.gcalConnect(); toast(`Google Calendar connected as ${r.email}`); onConnectorsChanged?.(); await draw(); }
+        catch (e) { status.className = 'conn-status err'; status.textContent = e.message; btn.disabled = false; cancel.classList.add('hidden'); }
+      };
+      const googleBtn = (label) => { const b = h('button.google-btn', h('span.g-mark', 'G'), h('span', label)); b.addEventListener('click', () => signIn(b)); return b; };
+      const canSignIn = c.configured || gmail?.customClient;
+      let main;
+      if (c.connected) {
+        const other = h('button.btn.btn-sm', 'Use a different account');
+        other.addEventListener('click', () => signIn(other));
+        main = h('div.conn-actions', other, h('button.btn.btn-sm.btn-danger', { on: { click: async () => {
+          if (!confirm(`Disconnect Google Calendar (${c.email})? Operator's access will be revoked.`)) return;
+          await api.connectors.gcalDisconnect().catch((e) => toast(e.message, true));
+          onConnectorsChanged?.(); await draw();
+        } } }, 'Disconnect'), cancel);
+      } else if (canSignIn) {
+        main = h('div', h('div.conn-actions', googleBtn('Sign in with Google'), cancel),
+          h('div.conn-note', 'Opens Google in your browser. Choose your account and allow calendar access, then come back here.'));
+      } else {
+        main = h('div.conn-note.warn', 'Sign in with Google isn’t set up in this build of Operator. Set up your own Google OAuth client in the Gmail card above (enable the Google Calendar API in the same project), then sign in here.');
+      }
+      return h('div.conn-card',
+        h('div.conn-head', h('span.conn-icon', icon('calendar')),
+          h('div.conn-title', h('b', 'Google Calendar'), h('small', c.connected ? `Connected as ${c.email}` : 'Read your schedule, find free time, create and change events')),
+          c.connected ? h('span.conn-badge', 'Connected') : null),
+        h('div.conn-scope', 'Operator asks to see your calendars and to view and edit events. Every change (new events, moves, cancellations, invitations and answers) is shown to you for approval first, in every permission mode. Add it to a conversation from the + menu or by typing @calendar.'),
+        main, status);
+    };
+
     const githubCard = (g) => {
       const status = h('div.conn-status');
       const fail = (e) => { status.className = 'conn-status err'; status.textContent = e.message; };

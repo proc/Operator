@@ -4,6 +4,7 @@ import { renderMarkdown } from './markdown.js';
 import { openSettings, applyTheme } from './settings.js';
 import { openScheduled } from './scheduled.js';
 import { linkifyFiles, showFile } from './filelinks.js';
+import { openModelPicker, makerOf, monogram } from './modelpicker.js';
 import { openMenu, closeMenu, menuIsOpen } from './menu.js';
 import { openContextPanel, closeContextPanel, contextBar } from './context.js';
 import { createLiveWhisper } from './live-whisper.js';
@@ -651,7 +652,8 @@ function renderControls() {
   const p = currentProvider();
   const model = s.model || p?.defaultModel;
   el.modelBtn.textContent = '';
-  add(el.modelBtn, h('span', shortModel(model)), h('span.chev', '▾'));
+  const mk = makerOf(model);
+  add(el.modelBtn, monogram(mk, 'mb-mono'), h('span', shortModel(model)), h('span.chev', '▾'));
   el.modelBtn.title = `${p?.name || ''} · ${model || 'no model'}`;
   const e = effortOf(s);
   el.effortBtn.textContent = '';
@@ -664,14 +666,6 @@ function renderControls() {
   el.modeBtn.title = `${m.long}: ${m.hint} (⇧Tab to cycle)`;
 }
 
-async function modelsFor(p) {
-  if (state.modelsByProvider[p.id]) return state.modelsByProvider[p.id];
-  try { state.modelsByProvider[p.id] = await api.models.list(p.id); } catch { state.modelsByProvider[p.id] = p.models || []; }
-  // Loading a provider's model list re-checks its context windows (models may have been reloaded).
-  if (p.id === currentProvider()?.id) refreshContextWindow({ fresh: true });
-  return state.modelsByProvider[p.id];
-}
-
 /** Reload every provider's model list and the current model's context window. */
 function reloadModels() {
   state.modelsByProvider = {};
@@ -681,27 +675,26 @@ function reloadModels() {
 
 function openModelMenu() {
   const s = state.current;
-  openMenu(el.modelBtn, {
-    search: true, searchPlaceholder: 'Search models…', width: 340,
-    footer: 'Models come from each provider’s /models list · Settings to add providers',
-    items: async () => {
-      const cur = currentProvider();
-      const providers = [cur, ...state.config.providers.filter((p) => p.id !== cur?.id)].filter(Boolean);
-      const lists = await Promise.all(providers.map((p) => modelsFor(p)));
-      const items = [];
-      providers.forEach((p, i) => {
-        const current = p.id === cur?.id ? (s.model || p.defaultModel) : null;
-        const ids = [...new Set([current, ...lists[i]].filter(Boolean))];
-        if (!ids.length) items.push({ section: p.name || p.baseURL, label: 'No models found', disabled: true });
-        for (const m of ids) items.push({
-          section: p.name || p.baseURL, label: shortModel(m), desc: m.includes('/') ? m : null,
-          checked: p.id === cur?.id && m === current, meta: m === p.defaultModel ? 'default' : null,
-          onSelect: () => selectModel(p.id, m),
-        });
-      });
-      items.push({ label: 'Reload models', desc: 'Fetch model lists again and re-check context windows', section: ' ', onSelect: () => { reloadModels(); setTimeout(openModelMenu, 0); } });
-      return items;
+  const cur = currentProvider();
+  openModelPicker(el.modelBtn, {
+    providers: state.config.providers,
+    providerId: cur?.id,
+    model: s.model || cur?.defaultModel,
+    // A provider's list, or why it couldn't be loaded (the error shows in the picker with Retry).
+    load: async (p) => {
+      if (state.modelsByProvider[p.id]) return { list: state.modelsByProvider[p.id] };
+      try {
+        const list = await api.models.list(p.id);
+        state.modelsByProvider[p.id] = list;
+        if (p.id === currentProvider()?.id) refreshContextWindow({ fresh: true });
+        return { list };
+      } catch (e) {
+        return { list: p.models || [], error: String(e.message || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') };
+      }
     },
+    onSelect: (pid, m) => selectModel(pid, m),
+    onReload: () => { state.modelsByProvider = {}; refreshContextWindow({ fresh: true }); },
+    onSettings: () => showSettings('providers'),
   });
 }
 
@@ -2002,7 +1995,7 @@ function renderConnectorChips() {
     add(el.connectorChips, h('span.connector-chip' + (ok ? '' : '.off'), {
       title: ok ? `${c.name} is added to this conversation${c.email ? ` (${c.email})` : ''}` : `${c.name} is not connected. Click to set it up.`,
       on: { click: (e) => { if (!e.target.closest('.cc-x') && !ok) showSettings('connectors'); } },
-    }, icon(id === 'gmail' ? 'mail' : id === 'github' ? 'branch' : 'plug'), h('span', ok ? c.name : `${c.name} · not connected`),
+    }, icon(id === 'gmail' ? 'mail' : id === 'github' ? 'branch' : id === 'gcal' ? 'calendar' : 'plug'), h('span', ok ? c.name : `${c.name} · not connected`),
     h('button.cc-x', { title: `Remove ${c.name} from this conversation`, on: { click: () => setConnector(id, false) } }, '×')));
   }
 }
@@ -2057,7 +2050,7 @@ const updatePopup = debounce(async () => {
       kind = 'mention';
       const files = await api.workspace.files(state.current.cwd, m[2]).catch(() => []);
       const q = m[2].toLowerCase();
-      const conns = state.connectors.filter((c) => !(state.current.connectors || []).includes(c.id) && (c.name.toLowerCase().startsWith(q) || c.id.startsWith(q)) && q.length >= 1)
+      const conns = state.connectors.filter((c) => !(state.current.connectors || []).includes(c.id) && (c.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(q)) || c.id.startsWith(q)) && q.length >= 1)
         .map((c) => ({ label: c.name, desc: c.connected ? 'Connector · add to this conversation' : 'Connector · not connected', insert: '', connector: c.id }));
       items = [...conns, ...files.slice(0, 30).map((f) => ({ label: f, desc: '', insert: '@' + f + ' ' }))];
       range = [pos - m[2].length - 1, pos];

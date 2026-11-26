@@ -379,6 +379,16 @@ function registerIpc() {
     const r = await connectors.gmail.connect(creds || {});
     return { ...r, list: connectors.list() };
   });
+  // Google Calendar: the same Google sign-in as Gmail (its own connection). A Google client the
+  // user set up for Gmail is reused, so they don't have to enter it twice.
+  handle('connectors:gcal:connect', async () => {
+    const g = connectors.gmail.store.get();
+    const creds = !connectors.calendar.isCustom() && connectors.gmail.isCustom(g) ? { clientId: g.clientId, clientSecret: g.clientSecret } : {};
+    const r = await connectors.calendar.connect(creds);
+    return { ...r, list: connectors.list() };
+  });
+  handle('connectors:gcal:cancel', () => { connectors.calendar.cancel?.(); connectors.calendar.cancel = null; return true; });
+  handle('connectors:gcal:disconnect', async () => { await connectors.calendar.disconnect(); return connectors.list(); });
   handle('connectors:github:start', () => connectors.github.startSignIn());
   handle('connectors:github:finish', async () => { const r = await connectors.github.finishSignIn(); return r; });
   handle('connectors:github:cancel', () => { connectors.github.cancel(); return true; });

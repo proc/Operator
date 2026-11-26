@@ -32,7 +32,7 @@ const DEFAULTS = { enabled: false, port: 8710, lan: false, passwordHash: '', tls
 const DESKTOP_ONLY = new Set([
   'workspace:pick', 'project:pickFolder', 'attachments:pick', 'voice:importModel', 'storage:reveal',
   'shell:openPath', 'shell:reveal', 'shell:openExternal', 'localnet:openSettings', 'media:askMic',
-  'anthropic:login', 'connectors:gmail:connect',
+  'anthropic:login', 'connectors:gmail:connect', 'connectors:gcal:connect',
   'files:open', 'files:reveal',
   'web:status', 'web:update', 'web:setPassword', 'web:signOutAll', 'web:tailscale', 'web:setTailscale',
 ]);

@@ -34,6 +34,10 @@ class GmailAccount {
   /** builtinClient(): Operator's own OAuth client ({clientId, clientSecret}) or null. */
   constructor(store, openExternal, builtinClient = () => null) {
     this.store = store;
+    // What this account is for. Subclasses (Google Calendar) change these and keep the sign-in.
+    this.label = 'Gmail';
+    this.scopes = SCOPES;
+    this.apiBase = () => ENDPOINTS().api;
     this.openExternal = openExternal;
     this.builtinClient = builtinClient;
     this.access = null; // { token, expires }
@@ -96,18 +100,18 @@ class GmailAccount {
         const err = u.searchParams.get('error');
         const ok = !err && u.searchParams.get('state') === state && u.searchParams.get('code');
         res.writeHead(ok ? 200 : 400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><meta charset="utf-8"><title>Operator</title><body style="font:15px system-ui;padding:40px;text-align:center">${ok ? '<h2>Operator is connected to Gmail</h2><p>You can close this tab.</p>' : `<h2>Gmail was not connected</h2><p>${err ? String(err).replace(/[<>&]/g, '') : 'Invalid response.'}</p>`}</body>`);
+        res.end(`<!doctype html><meta charset="utf-8"><title>Operator</title><body style="font:15px system-ui;padding:40px;text-align:center">${ok ? `<h2>Operator is connected to ${this.label}</h2><p>You can close this tab.</p>` : `<h2>${this.label} was not connected</h2><p>${err ? String(err).replace(/[<>&]/g, '') : 'Invalid response.'}</p>`}</body>`);
         clearTimeout(timer);
         server.close();
         if (ok) resolve(u.searchParams.get('code'));
-        else reject(new GmailError(err === 'access_denied' ? 'Gmail access was declined.' : `Google sign-in failed: ${err || 'invalid response'}`));
+        else reject(new GmailError(err === 'access_denied' ? `${this.label} access was declined.` : `Google sign-in failed: ${err || 'invalid response'}`));
       });
       server.on('error', (e) => { clearTimeout(timer); reject(e); });
       server.listen(0, '127.0.0.1', async () => {
         const redirect = `http://127.0.0.1:${server.address().port}`;
         this._redirect = redirect;
         const url = `${ep.auth}?${new URLSearchParams({
-          client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: SCOPES.join(' '),
+          client_id: clientId, redirect_uri: redirect, response_type: 'code', scope: this.scopes.join(' '),
           code_challenge: challenge, code_challenge_method: 'S256', access_type: 'offline', prompt: 'consent', state,
         })}`;
         this.lastAuthUrl = url;
@@ -121,9 +125,9 @@ class GmailAccount {
     // The tokens belong to the client that issued them, so remember which one for refreshing.
     this.store.set({ clientId, clientSecret, customClient: custom, refreshToken: tok.refresh_token });
     this.access = { token: tok.access_token, expires: Date.now() + (tok.expires_in || 3600) * 1000 };
-    const profile = await this.api('/profile');
-    this.store.set({ email: profile.emailAddress || '' });
-    return { email: profile.emailAddress || '' };
+    const email = await this.fetchEmail();
+    this.store.set({ email });
+    return { email };
   }
 
   async disconnect() {
@@ -142,31 +146,37 @@ class GmailAccount {
       const msg = data.error_description || data.error || `HTTP ${res.status}`;
       if (data.error === 'invalid_grant') {
         this.store.set({ refreshToken: '' });
-        throw new GmailError('Gmail access has expired or was revoked. Reconnect Gmail in Settings → Connectors.', 401);
+        throw new GmailError(`${this.label} access has expired or was revoked. Reconnect ${this.label} in Settings → Connectors.`, 401);
       }
       throw new GmailError(`Google token request failed: ${msg}`, res.status);
     }
     return data;
   }
 
+  /** The signed-in address, right after sign-in. */
+  async fetchEmail() {
+    const profile = await this.api('/profile');
+    return profile.emailAddress || '';
+  }
+
   async token() {
     if (this.access && this.access.expires - 60000 > Date.now()) return this.access.token;
     const s = this.store.get();
-    if (!s.refreshToken) throw new GmailError('Gmail is not connected. Connect it in Settings → Connectors.', 401);
+    if (!s.refreshToken) throw new GmailError(`${this.label} is not connected. Connect it in Settings → Connectors.`, 401);
     const tok = await this._tokenRequest({ client_id: s.clientId, client_secret: s.clientSecret, refresh_token: s.refreshToken, grant_type: 'refresh_token' });
     this.access = { token: tok.access_token, expires: Date.now() + (tok.expires_in || 3600) * 1000 };
     return this.access.token;
   }
 
   async api(path, { method = 'GET', query, body, signal } = {}) {
-    const url = `${ENDPOINTS().api}${path}${query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '').flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])))}` : ''}`;
+    const url = `${this.apiBase()}${path}${query ? `?${new URLSearchParams(Object.entries(query).filter(([, v]) => v != null && v !== '').flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])))}` : ''}`;
     for (let attempt = 0; ; attempt++) {
       const res = await fetch(url, { method, signal, headers: { Authorization: `Bearer ${await this.token()}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
       if (res.status === 401 && attempt === 0) { this.access = null; continue; }
       if ((res.status === 429 || res.status >= 500) && attempt < 2) { await new Promise((r) => setTimeout(r, 600 * (attempt + 1))); continue; }
       if (res.status === 204) return {};
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new GmailError(`Gmail API: ${data.error?.message || `HTTP ${res.status}`}`, res.status);
+      if (!res.ok) throw new GmailError(`${this.label} API: ${data.error?.message || `HTTP ${res.status}`}`, res.status);
       return data;
     }
   }

@@ -11,6 +11,7 @@ const TOOL_ICONS = {
   bash: 'terminal', bash_output: 'terminal', kill_shell: 'terminal', web_fetch: 'globe', todo_write: 'list', task: 'bot',
   gmail_search: 'mail', gmail_read: 'mail', gmail_list_labels: 'mail', gmail_list_drafts: 'mail', gmail_create_draft: 'mail', gmail_send: 'send', gmail_send_draft: 'send', gmail_modify: 'mail',
   github_repo: 'branch', github_list_issues: 'branch', github_list_pull_requests: 'branch', github_read: 'branch', github_pull_request_files: 'branch', github_checks: 'branch', github_create_issue: 'branch', github_comment: 'branch', github_create_pull_request: 'branch', github_review_pull_request: 'branch', github_merge_pull_request: 'branch', github_update_issue: 'branch',
+  calendar_list_calendars: 'calendar', calendar_list_events: 'calendar', calendar_get_event: 'calendar', calendar_free_busy: 'calendar', calendar_create_event: 'calendar', calendar_update_event: 'calendar', calendar_delete_event: 'calendar', calendar_respond: 'calendar',
   list_scheduled_tasks: 'clock', create_scheduled_task: 'clock', update_scheduled_task: 'clock', delete_scheduled_task: 'clock', run_scheduled_task: 'clock',
 };
 const TOOL_LABELS = {
@@ -18,6 +19,7 @@ const TOOL_LABELS = {
   bash: 'Bash', bash_output: 'Shell output', kill_shell: 'Kill shell', web_fetch: 'Fetch', todo_write: 'Tasks', task: 'Agent',
   gmail_search: 'Search mail', gmail_read: 'Read email', gmail_list_labels: 'Gmail labels', gmail_list_drafts: 'Drafts', gmail_create_draft: 'Draft email', gmail_send: 'Send email', gmail_send_draft: 'Send draft', gmail_modify: 'Organize mail',
   github_repo: 'Repository', github_list_issues: 'Issues', github_list_pull_requests: 'Pull requests', github_read: 'Read', github_pull_request_files: 'PR files', github_checks: 'Checks', github_create_issue: 'New issue', github_comment: 'Comment', github_create_pull_request: 'Open PR', github_review_pull_request: 'Review', github_merge_pull_request: 'Merge', github_update_issue: 'Update issue',
+  calendar_list_calendars: 'Calendars', calendar_list_events: 'Events', calendar_get_event: 'Event', calendar_free_busy: 'Free/busy', calendar_create_event: 'New event', calendar_update_event: 'Update event', calendar_delete_event: 'Delete event', calendar_respond: 'RSVP',
   list_scheduled_tasks: 'Scheduled tasks', create_scheduled_task: 'Schedule', update_scheduled_task: 'Update schedule', delete_scheduled_task: 'Delete schedule', run_scheduled_task: 'Run task',
 };
 const MAX_PROGRESS = 60000;
@@ -54,12 +56,33 @@ function summarize(name, args) {
     case 'github_checks': return args.number != null ? `#${args.number}` : s(args.ref) || 'current branch';
     case 'github_create_issue': case 'github_create_pull_request': return s(args.title);
     case 'github_review_pull_request': return args.number != null ? `#${args.number} ${s(args.event).toLowerCase().replace('_', ' ')}` : '';
+    case 'calendar_list_events': return s(args.query) || [args.time_min, args.time_max].filter(Boolean).join(' → ') || 'next 7 days';
+    case 'calendar_create_event': case 'calendar_update_event': return [args.summary, args.start].filter(Boolean).join(' · ') || s(args.event_id);
+    case 'calendar_get_event': case 'calendar_delete_event': return s(args.event_id);
+    case 'calendar_respond': return s(args.response);
+    case 'calendar_free_busy': return [args.time_min, args.time_max].filter(Boolean).join(' → ');
     case 'list_scheduled_tasks': return '';
     case 'create_scheduled_task': return [args.name, args.schedule && `${args.schedule}${args.time ? ` ${args.time}` : ''}${args.cron ? ` ${args.cron}` : ''}`].filter(Boolean).join(' · ');
     case 'update_scheduled_task': case 'delete_scheduled_task': case 'run_scheduled_task': return s(args.task_id);
     case 'todo_write': return Array.isArray(args.todos) ? `${args.todos.filter((t) => t?.status === 'completed').length}/${args.todos.length} completed` : '';
     default: { const j = JSON.stringify(args); return j.length > 2 ? j.slice(0, 160) : ''; }
   }
+}
+
+/** An event as it will be after the change the user is approving. */
+function renderCalendarPreview(c) {
+  const changed = new Set(c.changed || []);
+  const mark = (...k) => (k.some((x) => changed.has(x)) ? '.changed' : '');
+  const row = (k, v, cls = '') => (v ? h('div.sp-row' + cls, h('span.sp-k', k), h('span.sp-v', v)) : null);
+  return h('div.cal-preview' + (c.action === 'delete' ? '.del' : ''),
+    h('div.cal-title' + mark('summary'), icon('calendar'), h('span', c.title)),
+    row('When', c.when, mark('start', 'end')),
+    row('Where', c.location, mark('location')),
+    row('Calendar', c.calendar),
+    c.meet ? row('Video', 'Google Meet link') : null,
+    c.attendees.length ? row('Guests', c.attendees.join(', '), mark('attendees')) : null,
+    c.attendees.length ? h('div.cal-notify' + (c.notify ? '.on' : ''), c.notify ? (c.action === 'delete' ? 'Guests will be told it’s cancelled.' : c.action === 'respond' ? 'The organizer will see your answer.' : 'Guests will get an email.') : 'Guests won’t be emailed.') : null,
+    c.description && c.action !== 'delete' && c.action !== 'respond' ? h('div.sp-prompt' + mark('description'), c.description) : null);
 }
 
 /** What a GitHub post looks like before the user approves it. */
@@ -1097,7 +1120,7 @@ export class Transcript {
     const verb = p.kind === 'edit' ? (p.tool === 'write_file' ? 'create/overwrite this file' : 'make this edit')
       : p.kind === 'exec' ? 'run this command' : p.kind === 'network' ? 'fetch this URL'
       : p.kind === 'schedule' ? ({ create_scheduled_task: 'create this scheduled task', update_scheduled_task: 'change this scheduled task', delete_scheduled_task: 'delete this scheduled task', run_scheduled_task: 'run this scheduled task now' })[p.tool] || 'change scheduled tasks'
-      : p.kind === 'send' ? (p.preview?.github?.question || 'send this email') : p.tool === 'gmail_create_draft' ? 'save this draft in Gmail' : p.tool === 'gmail_modify' ? `${String(p.args?.action || 'change').replace(/_/g, ' ')} ${p.args?.message_ids?.length || ''} message(s) in Gmail` : `use ${p.tool}`;
+      : p.kind === 'send' ? (p.preview?.github?.question || p.preview?.calendar?.question || 'send this email') : p.tool === 'gmail_create_draft' ? 'save this draft in Gmail' : p.tool === 'gmail_modify' ? `${String(p.args?.action || 'change').replace(/_/g, ' ')} ${p.args?.message_ids?.length || ''} message(s) in Gmail` : `use ${p.tool}`;
     add(wrap, h('div.perm-q', icon('sparkle'), `Allow Operator to ${verb}?`));
     if (!card) {
       // Standalone (e.g. sub-agent tool calls)
@@ -1112,6 +1135,10 @@ export class Transcript {
         h('div.em-body', e.body || '(empty)'));
       if (card) { card.body.textContent = ''; add(card.body, emailEl); card.el.classList.add('open'); card.bodyBuilt = true; }
       else add(wrap, emailEl);
+    } else if (p.preview?.calendar) {
+      const el = renderCalendarPreview(p.preview.calendar);
+      if (card) { card.body.textContent = ''; add(card.body, el); card.el.classList.add('open'); card.bodyBuilt = true; }
+      else add(wrap, el);
     } else if (p.preview?.github) {
       const el = renderGitHubPreview(p.preview.github);
       if (card) { card.body.textContent = ''; add(card.body, el); card.el.classList.add('open'); card.bodyBuilt = true; }
@@ -1141,7 +1168,7 @@ export class Transcript {
     const ruleLabel = p.suggestion?.prefix ? `Always allow \`${p.suggestion.prefix}\`` : `Always allow ${p.tool}`;
     const actions = h('div.perm-actions',
       p.kind === 'send'
-        ? h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, icon('send'), p.preview?.github?.button || 'Send')
+        ? h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, icon(p.preview?.calendar ? 'calendar' : 'send'), p.preview?.github?.button || p.preview?.calendar?.button || 'Send')
         : h('button.btn.btn-primary.btn-sm', { on: { click: () => respond('allow') } }, 'Allow', h('kbd', '↵')),
       p.kind === 'send' || p.kind === 'schedule' ? null // approved one at a time
         : p.kind === 'edit'

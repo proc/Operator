@@ -6,6 +6,7 @@ const path = require('path');
 const { GmailAccount, gmailTools, gmailPrompt } = require('./gmail');
 const { builtinGoogleClient } = require('./google-client');
 const { GitHubAccount, githubTools, githubPrompt, cachedRepo } = require('./github');
+const { CalendarAccount, calendarTools, calendarPrompt } = require('./calendar');
 const { builtinGitHubClient } = require('./github-client');
 
 const SECRET_KEYS = new Set(['clientSecret', 'refreshToken', 'token']);
@@ -50,6 +51,7 @@ class ConnectorStore {
 
 const CATALOG = [
   { id: 'gmail', name: 'Gmail', description: 'Search, read, draft, organize and send email' },
+  { id: 'gcal', name: 'Google Calendar', description: 'Read your schedule, find free time, create and change events' },
   { id: 'github', name: 'GitHub', description: 'Issues, pull requests, reviews and CI checks' },
 ];
 
@@ -58,20 +60,22 @@ class Connectors {
     this.store = new ConnectorStore(dir, { encrypt, decrypt });
     this.gmail = new GmailAccount(this.store.scope('gmail'), openExternal, googleClient);
     this.github = new GitHubAccount(this.store.scope('github'), githubClient);
+    this.calendar = new CalendarAccount(this.store.scope('gcal'), openExternal, googleClient);
   }
   list() {
-    return CATALOG.map((c) => ({ ...c, ...(c.id === 'gmail' ? this.gmail.status() : c.id === 'github' ? this.github.status() : {}) }));
+    return CATALOG.map((c) => ({ ...c, ...(c.id === 'gmail' ? this.gmail.status() : c.id === 'github' ? this.github.status() : c.id === 'gcal' ? this.calendar.status() : {}) }));
   }
   /** Connectors that are both added to the session and connected. */
   active(session) {
     const want = new Set(session?.connectors || []);
-    const connected = { gmail: () => this.gmail.status().connected, github: () => this.github.status().connected };
+    const connected = { gmail: () => this.gmail.status().connected, github: () => this.github.status().connected, gcal: () => this.calendar.status().connected };
     return CATALOG.filter((c) => want.has(c.id) && (connected[c.id]?.() ?? true)).map((c) => c.id);
   }
   tools(session, { subagent = false } = {}) {
     const ids = this.active(session);
     const out = [];
     if (ids.includes('gmail')) out.push(...gmailTools(this.gmail, { readOnly: subagent }));
+    if (ids.includes('gcal')) out.push(...calendarTools(this.calendar, { readOnly: subagent }));
     if (ids.includes('github')) out.push(...githubTools(this.github, { cwd: session?.cwd, readOnly: subagent }));
     return out;
   }
@@ -79,6 +83,7 @@ class Connectors {
     const ids = this.active(session);
     const out = [];
     if (ids.includes('gmail')) out.push(gmailPrompt(this.gmail.status().email));
+    if (ids.includes('gcal')) out.push(calendarPrompt(this.calendar.status().email));
     if (ids.includes('github')) out.push(githubPrompt(this.github.status().login, cachedRepo(session?.cwd)));
     return out;
   }
