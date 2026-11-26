@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src voskmodel: data:; font-src 'self' data:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Operator</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top drag"></div>
+      <div class="sidebar-nav">
+        <button id="new-session" class="nav-row" title="New session (⌘N)"></button>
+        <label class="nav-row search-row" title="Search sessions">
+          <input id="session-search" placeholder="Search" spellcheck="false" autocomplete="off">
+        </label>
+      </div>
+      <nav id="session-list" class="session-list"></nav>
+      <div class="sidebar-bottom">
+        <button id="open-settings" class="btn btn-ghost btn-sm" title="Settings (⌘,)"></button>
+      </div>
+    </aside>
+    <div id="sidebar-resizer" class="resizer"></div>
+
+    <main class="main">
+      <header class="header drag">
+        <button id="toggle-sidebar" class="btn btn-icon no-drag" title="Toggle sidebar (⌘B)"></button>
+        <div class="header-title no-drag" id="session-title" title="Double-click to rename"></div>
+        <div class="header-spacer"></div>
+        <button id="view-btn" class="chip no-drag view-btn" title="Transcript view"></button>
+        <button id="workspace-chip" class="chip no-drag" title="Change workspace folder"></button>
+        <button id="toggle-inspector" class="btn btn-icon no-drag" title="Toggle inspector (⌘I)"></button>
+      </header>
+
+      <section id="transcript-wrap" class="transcript-wrap">
+        <div id="transcript" class="transcript"></div>
+        <button id="jump-bottom" class="jump-bottom hidden">↓ Jump to latest</button>
+      </section>
+
+      <footer class="composer-wrap">
+        <div id="task-dock" class="task-dock hidden"></div>
+        <div id="status-line" class="status-line hidden"></div>
+        <div id="queue-line" class="queue-line hidden"></div>
+        <div class="composer" id="composer">
+          <div id="attachments" class="attachments"></div>
+          <textarea id="input" rows="1" placeholder="Ask Operator to build, fix, or explain anything…  (/ for commands, @ to mention files)" spellcheck="true"></textarea>
+          <span id="suggest-hint" class="suggest-hint hidden"><kbd>Tab</kbd> to use suggestion</span>
+          <div id="popup" class="popup hidden"></div>
+          <div class="composer-bar">
+            <button id="attach-btn" class="btn btn-icon btn-ghost" title="Add files, images or folders"></button>
+            <button id="mic-btn" class="btn btn-icon btn-ghost mic-btn" title="Dictate (⌘⇧D)"></button>
+            <span id="rec-status" class="rec-status hidden"></span>
+            <div id="connector-chips" class="connector-chips"></div>
+            <div class="spacer"></div>
+            <button id="model-btn" class="ctl-btn" title="Model"></button>
+            <button id="effort-btn" class="ctl-btn ctl-dim" title="Thinking level"></button>
+            <button id="mode-btn" class="ctl-btn" title="Approval mode (⇧Tab to cycle)"></button>
+            <div id="ctx-meter" class="ctx-meter" title="Context used"></div>
+            <button id="send-btn" class="send-btn" title="Send (Enter)"></button>
+          </div>
+        </div>
+        <div id="bg-line" class="bg-panel hidden"></div>
+      </footer>
+    </main>
+
+    <div id="inspector-resizer" class="resizer"></div>
+    <aside id="inspector" class="inspector"></aside>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root" class="toast-root"></div>
+  <!-- Offline speech recognition engine (Vosk/Kaldi compiled to WebAssembly); defines window.Vosk -->
+  <script src="vendor/vosk.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

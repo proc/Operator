@@ -1,0 +1,92 @@
+{
+  "name": "operator",
+  "productName": "Operator",
+  "version": "0.1.0",
+  "description": "Desktop agentic coding harness for any OpenAI-compatible endpoint",
+  "main": "src/main/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "test": "node --test test/",
+    "postinstall": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js --optional",
+    "prestart": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
+    "predev": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
+    "build:whisper": "node scripts/build-whisper.js",
+    "dist": "node scripts/build-icon.js && node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js && electron-builder --mac --arm64",
+    "icon": "node scripts/build-icon.js --force"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^45.4.1",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.6.0",
+    "@highlightjs/cdn-assets": "^11.12.0",
+    "marked": "^18.2.1",
+    "vosk-browser": "^0.0.8"
+  },
+  "overrides": {
+    "minimatch@>=7.0.0 <11.0.1": "^11.0.1",
+    "uuid@<11.1.1": "^11.1.1"
+  },
+  "author": "Operator",
+  "build": {
+    "appId": "dev.operator.desktop",
+    "productName": "Operator",
+    "copyright": "Operator",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "package.json",
+      "src/**/*",
+      "!node_modules/vosk-browser{,/**/*}",
+      "!node_modules/electron-builder{,/**/*}"
+    ],
+    "asar": true,
+    "afterSign": "scripts/adhoc-sign.js",
+    "mac": {
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "assets/icon.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "darkModeSupport": true,
+      "extraResources": [
+        {
+          "from": "vendor/whisper/darwin-arm64",
+          "to": "whisper/darwin-arm64",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Operator uses the microphone for dictation. Speech is transcribed on this Mac.",
+        "NSLocalNetworkUsageDescription": "Operator connects to AI model servers and tools on your local network (for example a model server at a 10.x or 192.168.x address)."
+      }
+    },
+    "extraResources": [
+      {
+        "from": ".",
+        "to": ".",
+        "filter": [
+          "google-oauth.json"
+        ]
+      }
+    ]
+  },
+  "allowScripts": {
+    "electron-winstaller@5.4.0": true
+  }
+}

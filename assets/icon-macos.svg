@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- macOS app icon: full-bleed (macOS applies its own rounded shape), generated from icon.svg's glyphs.
+     scripts/build-icon.js renders this to assets/icon.png. Edit icon.svg's glyphs, then rerun: npm run icon -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: #0c172e;
+      }
+
+      .cls-2, .cls-3 {
+        stroke-linecap: square;
+      }
+
+      .cls-2, .cls-3, .cls-4, .cls-5 {
+        stroke: #8dd5e3;
+      }
+
+      .cls-2, .cls-3, .cls-4, .cls-5, .cls-6, .cls-7 {
+        fill: none;
+        stroke-linejoin: round;
+      }
+
+      .cls-2, .cls-4 {
+        stroke-width: 7.64px;
+      }
+
+      .cls-3 {
+        stroke-width: 8.97px;
+      }
+
+      .cls-4, .cls-5, .cls-6, .cls-7 {
+        stroke-linecap: round;
+      }
+
+      .cls-5 {
+        stroke-width: 6.97px;
+      }
+
+      .cls-6 {
+        stroke: #e6e6e5;
+        stroke-width: 1.99px;
+      }
+
+      .cls-7 {
+        stroke: #1a1d4f;
+        stroke-width: .66px;
+      }
+
+      .cls-8 {
+        fill: #223368;
+      }
+    </style>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26397a"/>
+      <stop offset="1" stop-color="#1d2b5a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <g transform="translate(512 512) scale(3.8) translate(-120.5 -101.5)">
+<line class="cls-5" x1="179.72" y1="123.21" x2="207.1" y2="123.55"/>
+      <polyline class="cls-5" points="153.4 96.61 177.74 108.57 153.4 120.58"/>
+      <polyline class="cls-3" points="112.7 89.83 137.06 107.52 112.11 125.91"/>
+      <line class="cls-2" x1="71.47" y1="113.58" x2="97.04" y2="113.58"/>
+      <line class="cls-2" x1="71.32" y1="100.94" x2="96.92" y2="101.29"/>
+      <path class="cls-4" d="M47.85,67.47l-1.82,1.13c-3.22.87-5.27,3.26-6.47,6.13l-.14.33c-.61,1.47-.51,3.09-.5,4.81l.06,9.98c0,2.47.39,4.9-.39,7.11-1.11,3.16-2.38,6.35-3.25,9.72l3.16,6.21c.58,1.13.48,2.45.5,3.85l.14,12.6c.02,1.71-.1,3.34.35,4.79,1.09,3.56,3.72,6.12,7.51,6.95l1.85,1.09"/>
+  </g>
+</svg>
