@@ -993,6 +993,11 @@ code.inline { background: color-mix(in srgb, var(--text) 8%, transparent); borde
 .composer-row > .btn-icon { width: 32px; height: 32px; padding: 0; display: inline-flex; align-items: center; justify-content: center; border-radius: 10px; color: var(--text-2); flex: none; }
 .composer-row > .btn-icon:hover { color: var(--text); }
 .composer-row > .btn-icon .icon { width: 17px; height: 17px; }
+/* Inline AI completion: the rest of the suggestion shows as ghost text after what's typed; Tab accepts it. */
+.composer-row .input-wrap { flex: 1; min-width: 0; position: relative; display: flex; }
+.input-ghost { position: absolute; inset: 0; padding: 5px 6px; font-size: calc(var(--fs) + 0.5px); line-height: 22px; white-space: pre-wrap; overflow-wrap: break-word; overflow: hidden; pointer-events: none; color: transparent; }
+.input-ghost:empty { display: none; }
+.input-ghost .ghost-rest { color: var(--text-3); }
 .composer-row .suggest-hint, .composer-row .rec-status { position: static; flex: none; align-self: center; white-space: nowrap; padding: 0 4px; }
 .send-btn { width: 28px; height: 28px; border-radius: 50%; flex: none; margin: 2px; }
 .send-btn:disabled { display: none; }

@@ -58,7 +58,10 @@
           <div id="attachments" class="attachments"></div>
           <div class="composer-row">
             <button id="attach-btn" class="btn btn-icon btn-ghost" title="Add files, images or folders"></button>
-            <textarea id="input" rows="1" placeholder="Ask anything, / for commands, @ for files" spellcheck="true"></textarea>
+            <div class="input-wrap">
+              <div id="input-ghost" class="input-ghost" aria-hidden="true"></div>
+              <textarea id="input" rows="1" placeholder="Ask anything, / for commands, @ for files" spellcheck="true"></textarea>
+            </div>
             <span id="suggest-hint" class="suggest-hint hidden"><kbd>Tab</kbd> to use suggestion</span>
             <span id="rec-status" class="rec-status hidden"></span>
             <button id="mic-btn" class="btn btn-icon btn-ghost mic-btn" title="Dictate (⌘⇧D)"></button>

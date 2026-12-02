@@ -14,8 +14,12 @@ function fakeLmStudio() {
     if (req.url.startsWith('/api/v0/models/')) return res.end(JSON.stringify({ id: decodeURIComponent(req.url.split('/').pop()), loaded_context_length: req.url.endsWith('llama') ? 8192 : state.ctx }));
     res.statusCode = 404; res.end('{}');
   });
-  return new Promise((r) => server.listen(1234, '127.0.0.1', () => r({ server, state })))
-    .catch(() => new Promise((r) => server.listen(0, '127.0.0.1', () => r({ server, state }))));
+  // Any free port: LM Studio is recognised by the provider's name, so it needn't be on 1234
+  // (which a real LM Studio, or anything else, may already be using).
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve({ server, state }));
+  });
 }
 
 test('a reloaded model gets its new context window on refresh, model list reload, or switching models', async (t) => {

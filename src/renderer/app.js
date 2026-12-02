@@ -76,7 +76,7 @@ const state = {
 
 // ------------------------------------------------------------------ elements
 const el = {
-  app: $('#app'), sessionList: $('#session-list'), input: $('#input'),
+  app: $('#app'), sessionList: $('#session-list'), input: $('#input'), ghost: $('#input-ghost'),
   send: $('#send-btn'), title: $('#session-title'), workspace: $('#workspace-chip'), provider: $('#provider-select'),
   modelBtn: $('#model-btn'), effortBtn: $('#effort-btn'), modeBtn: $('#mode-btn'), inspector: $('#inspector'),
   status: $('#status-line'), queue: $('#queue-line'), ctx: $('#ctx-meter'), popup: $('#popup'), attachments: $('#attachments'),
@@ -114,13 +114,39 @@ function ensureSuggestion(s) {
   suggestAsked.add(s.id);
   api.session.suggest(s.id).then((text) => { if (text && !s.suggestion) { s.suggestion = text; if (state.current === s) renderSuggestion(); } }).catch(() => {});
 }
+/** The rest of the suggestion when what's typed is the start of it (case-insensitive), else ''. */
+function suggestionRest() {
+  const sug = currentSuggestion();
+  const v = el.input.value;
+  if (!sug || !v || state.popup || v.length >= sug.length || sug.slice(0, v.length).toLowerCase() !== v.toLowerCase()) return '';
+  return sug.slice(v.length);
+}
+/** Accept the suggestion (or the rest of it, keeping what was typed). Returns false if there is none to accept. */
+function acceptSuggestion() {
+  const sug = currentSuggestion();
+  if (!sug) return false;
+  if (!el.input.value) { fillComposer(sug); return true; }
+  const rest = suggestionRest();
+  if (!rest) return false;
+  fillComposer(el.input.value + rest);
+  return true;
+}
+function renderGhost() {
+  const rest = suggestionRest();
+  el.ghost.replaceChildren();
+  if (!rest) return;
+  // Typed text stays invisible here so the rest lines up just after the caret.
+  el.ghost.append(document.createTextNode(el.input.value), h('span.ghost-rest', rest));
+  el.ghost.scrollTop = el.input.scrollTop;
+}
 function renderSuggestion() {
   const sug = currentSuggestion();
   const sub = state.subView;
   el.input.placeholder = sub ? `Message ${sub.label || 'the sub-agent'}…` : sug || (state.current?.kind === 'chat' ? 'Ask anything, / for commands' : DEFAULT_PLACEHOLDER);
-  const show = !!sug && !el.input.value && !state.attachments.length;
+  const show = !!sug && !state.attachments.length && (!el.input.value || !!suggestionRest());
   el.composer.classList.toggle('has-suggestion', show);
   el.suggestHint.classList.toggle('hidden', !show);
+  renderGhost();
 }
 
 const transcript = new Transcript($('#transcript'), el.scroller, {
@@ -2463,7 +2489,7 @@ function drawPopup() {
   el.popup.children[p.sel]?.scrollIntoView({ block: 'nearest' });
 }
 
-function closePopup() { state.popup = null; el.popup.classList.add('hidden'); }
+function closePopup() { state.popup = null; el.popup.classList.add('hidden'); renderSuggestion(); }
 
 function acceptPopup() {
   const p = state.popup;
@@ -2799,7 +2825,9 @@ function bindUi() {
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); return; }
     if (e.key === 'Tab' && e.shiftKey) { e.preventDefault(); cycleMode(); return; }
-    if ((e.key === 'Tab' || e.key === 'ArrowRight') && !el.input.value && currentSuggestion()) { e.preventDefault(); fillComposer(currentSuggestion()); return; }
+    // Tab accepts the suggestion, or completes it when what's typed is its start; → does the same with the caret at the end.
+    const atEnd = el.input.selectionStart === el.input.value.length && el.input.selectionEnd === el.input.value.length;
+    if ((e.key === 'Tab' || (e.key === 'ArrowRight' && atEnd)) && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && acceptSuggestion()) { e.preventDefault(); return; }
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && state.history.length && (!el.input.value || state.historyIdx !== -1) && !el.input.value.includes('\n')) {
       e.preventDefault();
       state.historyIdx = Math.max(-1, Math.min(state.history.length - 1, state.historyIdx + (e.key === 'ArrowUp' ? 1 : -1)));
@@ -2808,6 +2836,7 @@ function bindUi() {
     }
   });
   el.input.addEventListener('blur', () => setTimeout(closePopup, 150));
+  el.input.addEventListener('scroll', () => { el.ghost.scrollTop = el.input.scrollTop; });
   el.input.addEventListener('paste', (e) => {
     const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
     if (files.length) { e.preventDefault(); addImageFiles(files); }
