@@ -880,7 +880,7 @@ function registerIpc() {
     return true;
   });
 
-  const storage = () => new Storage({ userData, sessions, electronSession: win?.webContents.session, isRunning: (id) => !!agents.get(id)?.running });
+  const storage = () => new Storage({ userData, sessions, electronSession: win?.webContents.session, isRunning: (id) => !!agents.get(id)?.running, browserSession: () => browser.session(), whisper, voice: voiceModels });
   handle('storage:info', () => storage().info());
   handle('storage:clear', async (kind) => {
     const r = await storage().clear(kind);

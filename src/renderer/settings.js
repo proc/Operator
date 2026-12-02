@@ -788,9 +788,13 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
       if (confirmText && !confirm(confirmText)) return;
       btn.disabled = true;
       try {
-        const r = await api.storage.clear(kind);
-        toast(kind === 'cache' ? 'Cache cleared · GPU shader caches are removed the next time Operator starts' : `${r.count} session${r.count === 1 ? '' : 's'} ${kind === 'history' ? 'trimmed' : 'deleted'}${r.skipped ? ` · ${r.skipped} running, skipped` : ''}`);
-        if (kind !== 'cache') onDataChanged?.(kind);
+        // Browsing data goes through the browser's own (desktop-only) action, which also reloads open tabs.
+        const r = kind === 'browser' ? await api.browser.clearData() : await api.storage.clear(kind);
+        toast(kind === 'cache' ? 'Cache cleared · GPU shader caches are removed the next time Operator starts'
+          : kind === 'models' ? `${r.count} speech model${r.count === 1 ? '' : 's'} removed`
+          : kind === 'browser' ? 'Cleared Operator’s browsing data'
+          : `${r.count} session${r.count === 1 ? '' : 's'} ${kind === 'history' ? 'trimmed' : 'deleted'}${r.skipped ? ` · ${r.skipped} running, skipped` : ''}`);
+        if (kind !== 'cache' && kind !== 'models' && kind !== 'browser') onDataChanged?.(kind);
       } catch (e) { toast(e.message, true); }
       if (tab === 'storage') render();
     };
@@ -802,9 +806,11 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     add(box, 
       h('div.storage-total', h('div', h('div.storage-big', fmtBytes(info.total)), h('div', { style: { fontSize: '12.5px', color: 'var(--text-3)' } }, 'Used by Operator on this computer')),
         h('button.btn.btn-sm', { on: { click: () => api.storage.reveal() } }, icon('folder'), document.body.classList.contains('platform-darwin') ? 'Show in Finder' : 'Open folder')),
-      h('div.storage-bar', seg(s.bytes, 'var(--accent)', 'Sessions'), seg(info.cache, 'var(--blue)', 'Cache'), seg(info.other, 'var(--text-3)', 'Other')),
-      h('div.storage-legends', legend('var(--accent)', 'Sessions', s.bytes), legend('var(--blue)', 'Cache', info.cache), legend('var(--text-3)', 'Other', info.other)),
-      row('App cache', info.pendingGpuClear ? 'Web and code caches cleared. GPU shader caches will be removed when Operator next starts.' : 'Web, code and GPU shader caches. Safe to clear any time; rebuilt as needed.', info.cache, 'Clear cache', 'cache', null, false, false),
+      h('div.storage-bar', seg(s.bytes, 'var(--accent)', 'Sessions'), seg(info.cache, 'var(--blue)', 'Cache'), seg(info.models, 'var(--green, #3fa66a)', 'Speech models'), seg(info.browser, 'var(--orange, #d9893b)', 'Browser data'), seg(info.other, 'var(--text-3)', 'Other')),
+      h('div.storage-legends', legend('var(--accent)', 'Sessions', s.bytes), legend('var(--blue)', 'Cache', info.cache), legend('var(--green, #3fa66a)', 'Speech models', info.models), legend('var(--orange, #d9893b)', 'Browser data', info.browser), legend('var(--text-3)', 'Other', info.other)),
+      row('App cache', info.pendingGpuClear ? 'Web and code caches cleared. GPU shader caches will be removed when Operator next starts.' : 'Web, code and GPU shader caches, including the built-in browser’s. Safe to clear any time; rebuilt as needed.', info.cache, 'Clear cache', 'cache', null, false, false),
+      row('Speech models', 'Downloaded and imported dictation models. They can be downloaded again in Settings → Voice.', info.models, 'Remove', 'models', 'Remove all dictation speech models?\n\nDownloaded models can be fetched again in Settings → Voice; imported models have to be imported again.', false, !info.models),
+      row('Browser data', 'Cookies and site data in Operator’s built-in browser. Clearing signs you out of sites there.', info.browser, 'Clear', 'browser', 'Clear cookies and site data in Operator’s built-in browser?\n\nYou’ll be signed out of sites there. This cannot be undone.', false, !info.browser),
       row('Rewind snapshots & compacted history', `File snapshots for rewinding code (${fmtBytes(s.snapshots)}) and full history kept after compaction (${fmtBytes(s.archived)}). Conversations are kept; past messages can no longer restore files.`, s.history, 'Clear', 'history', 'Clear rewind snapshots and compacted history from all sessions?\n\nConversations stay, but rewinding to past messages will no longer restore files. This cannot be undone.', false, !s.history),
       row(`Sessions older than ${s.oldDays} days`, `${s.oldCount} session${s.oldCount === 1 ? '' : 's'} not opened in ${s.oldDays} days (pinned sessions are kept).`, s.oldBytes, 'Delete', 'old', `Permanently delete ${s.oldCount} session(s) older than ${s.oldDays} days? This cannot be undone.`, true, !s.oldCount),
       row('All sessions', `${s.count} session${s.count === 1 ? '' : 's'}. Settings and provider keys are kept.`, s.bytes, 'Delete all', 'all', `Permanently delete all ${s.count} session(s)? Running sessions are skipped. This cannot be undone.`, true, !s.count),
