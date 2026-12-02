@@ -368,6 +368,14 @@ class BrowserController {
       const pt = await this.pointOf(tab, ref);
       if (pt.pw) throw new Error(refusal);
       await this.click({ ref, tabId: tab.id });
+      // A click can miss focusing the field (an overlay in the way, the pane not on screen yet, a
+      // window that isn't active): then focus it directly, so the text never goes somewhere else.
+      await this.onElement(tab, ref, `function () {
+        const el = this.nodeType === 1 ? this : this.parentElement;
+        let a = document.activeElement;
+        while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+        if (a !== el && !el.contains(a)) el.focus({ preventScroll: true });
+      }`);
     }
     if (await this.focusedIsPassword(tab)) throw new Error(refusal);
     await this.cdp(tab, 'Input.insertText', { text: String(text) });
