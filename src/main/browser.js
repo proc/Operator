@@ -199,9 +199,12 @@ class BrowserController {
     } else if (method === 'Network.responseReceived') {
       const r = tab.net.get(p.requestId);
       if (r) { r.status = p.response.status; r.mime = p.response.mimeType; }
+    } else if (method === 'Network.loadingFinished') {
+      const r = tab.net.get(p.requestId);
+      if (r) r.done = true;
     } else if (method === 'Network.loadingFailed') {
       const r = tab.net.get(p.requestId);
-      if (r) r.failed = p.errorText;
+      if (r) { r.failed = p.errorText; r.done = true; }
     }
   }
 
@@ -380,6 +383,21 @@ class BrowserController {
     if (await this.focusedIsPassword(tab)) throw new Error(refusal);
     await this.cdp(tab, 'Input.insertText', { text: String(text) });
     await sleep(50);
+    // Input.insertText can be dropped while the pane is still coming on screen or the window
+    // isn't active: if the field didn't get the text, focus it and insert it from inside the page.
+    if (ref && text) {
+      await this.onElement(tab, ref, `function (text) {
+        const el = this.nodeType === 1 ? this : this.parentElement;
+        if (!('value' in el) && !el.isContentEditable) return;
+        const now = 'value' in el ? el.value : el.textContent;
+        if (now.includes(text)) return;
+        el.focus({ preventScroll: true });
+        if (!document.execCommand('insertText', false, text) && 'value' in el) {
+          el.value += text;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }`, [String(text)]);
+    }
     return this.pageInfo(tab);
   }
 
@@ -489,6 +507,8 @@ class BrowserController {
     const tab = await this.tab(tabId);
     if (requestId) {
       const req = tab.net.get(requestId);
+      // The body can only be read once loading has finished: give a request still in flight a moment.
+      for (const end = Date.now() + 5000; req && !req.done && Date.now() < end;) await sleep(50);
       const body = await this.cdp(tab, 'Network.getResponseBody', { requestId }).catch((e) => { throw new Error(`No body for ${requestId}: ${e.message}`); });
       const text = body.base64Encoded ? `(binary, ${Math.round(body.body.length * 0.75)} bytes)` : body.body;
       return { ...this.pageInfo(tab), request: req, body: text.length > 30000 ? text.slice(0, 30000) + '\n…[truncated]' : text };

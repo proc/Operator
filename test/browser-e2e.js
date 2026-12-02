@@ -80,7 +80,12 @@ async function main() {
   assert.match(r.content, /boom from page/);
   r = await run('browser_logs', { only_errors: true });
   assert.doesNotMatch(r.content, /clicked Ada/);
-  r = await run('browser_logs', { kind: 'network', pattern: '/api' });
+  // The page's fetch('/api') runs after the click returns: wait for it to complete.
+  for (const end = Date.now() + 5000; ;) {
+    r = await run('browser_logs', { kind: 'network', pattern: '/api' });
+    if (/→ 200/.test(r.content) || Date.now() > end) break;
+    await new Promise((res) => setTimeout(res, 100));
+  }
   assert.match(r.content, /GET .*\/api\?x=1 → 200/);
   const reqId = r.content.match(/\[([^\]]+)\] GET/)[1];
   r = await run('browser_logs', { request_id: reqId });
