@@ -7,6 +7,7 @@ const cache = new Map(); // `${providerId}|${model}` -> { contextWindow, source,
 // Local runtimes (Ollama, LM Studio) report the window the model is *loaded* with, which changes
 // when it's reloaded with other settings, so their answers are only trusted briefly.
 const LOCAL_TTL = 15e3;
+const MISS_TTL = 5 * 60e3; // nothing found: try again after this, or when the user asks
 const isLocalSource = (src) => src === 'ollama' || src === 'lmstudio';
 const listCache = new Map(); // providerId -> { at, entries: Map(id -> raw) }
 
@@ -34,20 +35,26 @@ async function getJson(url, provider, opts = {}) {
 function contextFromEntry(m) {
   if (!m || typeof m !== 'object') return null;
   const cands = [
-    m.loaded_context_length, m.context_length, m.context_window, m.max_context_length, m.max_model_len,
+    // What the server will actually load it with comes before what the model supports.
+    m.loaded_context_length, m.meta?.loaded_context_length, m.cranium?.loaded_context_length, m.cranium?.plan?.ctx, m.context_length, m.context_window, m.max_context_length, m.max_model_len,
     m.max_input_tokens, m.input_token_limit, m.inputTokenLimit, m.context_size, m.max_tokens_context,
     m.top_provider?.context_length, m.metadata?.context_length, m.limits?.max_context_tokens,
-    m.capabilities?.limits?.max_context_window_tokens, m.meta?.n_ctx_train,
+    m.capabilities?.limits?.max_context_window_tokens, m.meta?.context_length, m.meta?.n_ctx,
+    m.cranium?.context_length, m.details?.context_length, m.n_ctx, m.max_seq_len, m.max_sequence_length,
+    m.meta?.n_ctx_train,
   ];
   for (const c of cands) { const n = Number(c); if (Number.isFinite(n) && n >= 1024) return n; }
   return null;
 }
 
+/** The entry says what the model is loaded with right now (not just what it supports): that changes when it's reloaded. */
+const hasLoadedSize = (m) => !!m && typeof m === 'object' && [m.loaded_context_length, m.meta?.loaded_context_length, m.cranium?.loaded_context_length, m.cranium?.plan?.ctx].some((v) => Number(v) >= 1024);
+
 const isLocal = (provider) => /localhost|127\.0\.0\.1|\[::1\]|:11434|:1234|ollama|lmstudio|lm-studio/i.test(`${provider.baseURL || ''} ${provider.name || ''}`);
 
 async function modelEntries(provider) {
   const hit = listCache.get(provider.id);
-  if (hit && Date.now() - hit.at < (isLocal(provider) ? LOCAL_TTL : 10 * 60e3)) return hit.entries;
+  if (hit && Date.now() - hit.at < (isLocal(provider) || hit.dynamic ? LOCAL_TTL : 10 * 60e3)) return hit.entries;
   let list;
   if (provider.type === 'anthropic') {
     // Models API: max_input_tokens is the context window.
@@ -58,7 +65,7 @@ async function modelEntries(provider) {
   }
   const entries = new Map();
   for (const m of list) { const id = typeof m === 'string' ? m : m.id || m.name; if (id) entries.set(id, m); }
-  listCache.set(provider.id, { at: Date.now(), entries });
+  listCache.set(provider.id, { at: Date.now(), entries, dynamic: list.some(hasLoadedSize) });
   return entries;
 }
 
@@ -68,6 +75,26 @@ async function fromOllama(provider, model) {
   // Effective runtime window is num_ctx when configured on the model.
   const numCtx = String(j.parameters || '').match(/num_ctx\s+(\d+)/);
   if (numCtx) return Number(numCtx[1]);
+  for (const [k, v] of Object.entries(j.model_info || {})) if (k.endsWith('.context_length') && Number(v) > 0) return Number(v);
+  return null;
+}
+
+/** OpenAI-style GET /models/{id}: some servers only put details on the single-model answer. */
+async function fromModelEntry(provider, model) {
+  const j = await getJson(`${base(provider)}/models/${model.split('/').map(encodeURIComponent).join('/')}`, provider, { timeout: 5000 });
+  const e = j?.data && !Array.isArray(j.data) ? j.data : j;
+  const n = contextFromEntry(e);
+  return n && hasLoadedSize(e) ? { n, dynamic: true } : n;
+}
+
+/** Ollama-compatible POST /api/show on any server (Ollama itself, and gateways that copy its API). */
+async function fromShow(provider, model) {
+  const j = await getJson(`${root(provider)}/api/show`, provider, { body: { model }, timeout: 5000 });
+  if (!j || typeof j !== 'object') return null;
+  const numCtx = String(j.parameters || '').match(/num_ctx\s+(\d+)/);
+  if (numCtx) return Number(numCtx[1]);
+  const n = contextFromEntry(j);
+  if (n) return hasLoadedSize(j) ? { n, dynamic: true } : n;
   for (const [k, v] of Object.entries(j.model_info || {})) if (k.endsWith('.context_length') && Number(v) > 0) return Number(v);
   return null;
 }
@@ -105,25 +132,37 @@ function fromTable(model) {
  */
 async function resolveContextWindow(provider, model, { fresh = false } = {}) {
   if (!provider || !model) return { contextWindow: null, source: 'unknown' };
+  const own = Number(provider.contextWindows?.[model]);
+  if (own > 0) return { contextWindow: own, source: 'override' };
   const override = Number(provider.contextWindowOverride);
   if (override > 0) return { contextWindow: override, source: 'override' };
+  // A limit the server enforced (from its "too long" error) beats any size it advertises.
+  const learnedSaved = Number(provider.learnedContextWindows?.[model]);
+  if (learnedSaved > 0) return { contextWindow: learnedSaved, source: 'learned' };
   const key = `${provider.id}|${model}`;
   const hit = cache.get(key);
   if (fresh) listCache.delete(provider.id);
-  else if (hit && !(hit.local && Date.now() - hit.at > LOCAL_TTL)) return { contextWindow: hit.contextWindow, source: hit.source };
+  else if (hit?.miss && Date.now() - hit.at < MISS_TTL) return { contextWindow: null, source: 'unknown' };
+  else if (hit && !hit.miss && !(hit.local && Date.now() - hit.at > LOCAL_TTL)) return { contextWindow: hit.contextWindow, source: hit.source };
   let n = null, source = 'unknown';
   const entries = await modelEntries(provider);
+  let dynamic = false; // a loaded size: re-checked like a local runtime's
   n = contextFromEntry(entries.get(model));
-  if (n) source = 'endpoint';
+  if (n) { source = 'endpoint'; dynamic = hasLoadedSize(entries.get(model)); }
   const url = base(provider);
   if (!n && (/:11434|ollama/i.test(url) || /ollama/i.test(provider.name || ''))) { n = await fromOllama(provider, model); if (n) source = 'ollama'; }
   if (!n && (/:1234|lmstudio|lm-studio/i.test(url) || /lm ?studio/i.test(provider.name || ''))) { n = await fromLmStudio(provider, model); if (n) source = 'lmstudio'; }
+  if (!n && provider.type !== 'anthropic') {
+    n = await fromModelEntry(provider, model) || await fromShow(provider, model);
+    if (n?.dynamic) { dynamic = true; n = n.n; }
+    if (n) source = 'endpoint';
+  }
   // A limit learned from an overflow error outranks the guess from the table.
   if (!n && hit?.source === 'learned') return { contextWindow: hit.contextWindow, source: 'learned' };
   if (!n) { n = fromTable(model); if (n) source = 'known'; }
   const r = { contextWindow: n, source };
-  if (n) cache.set(key, { ...r, at: Date.now(), local: isLocalSource(source) || (source === 'endpoint' && isLocal(provider)) });
-  else cache.delete(key);
+  if (n) cache.set(key, { ...r, at: Date.now(), local: isLocalSource(source) || (source === 'endpoint' && (dynamic || isLocal(provider))) });
+  else cache.set(key, { contextWindow: null, source: 'unknown', at: Date.now(), miss: true }); // don't ask again every turn
   return r;
 }
 
@@ -146,11 +185,20 @@ function isContextOverflow(message) {
 function parseOverflow(message) {
   const s = String(message || '');
   const pats = [
+    // llama.cpp: "request (9000 tokens) exceeds the available context size (8192 tokens)", or its JSON "n_ctx": 8192
+    /available context size \((\d+) tokens?\)/i, /"?n_ctx"?\s*[:=]\s*(\d+)/i,
+    // LM Studio: "...the model is loaded with context length of only 4096 tokens"
+    /context length of (?:only )?(\d+)/i, /loaded with (?:a )?context (?:length|size|window) of (\d+)/i,
     /maximum context length is (\d+)/i, /context (?:length|window|size|limit) (?:is|of) (\d+)/i,
     /(\d+) tokens? (?:context|limit|maximum)/i, /max(?:imum)?[_ ]?(?:context|model)[_ ]?(?:length|len)[^\d]{0,10}(\d{4,})/i,
   ];
   for (const p of pats) { const m = s.match(p); if (m && Number(m[1]) >= 1024) return Number(m[1]); }
   return null;
+}
+
+/** True when the size on record is what the server has the model loaded with, which can change under us. */
+function isDynamic(provider, model) {
+  return !!cache.get(`${provider?.id}|${model}`)?.local;
 }
 
 /** Forget what's known about a provider's models (its model list was reloaded, or its settings changed). */
@@ -159,4 +207,4 @@ function clearCache(providerId) {
   if (providerId) listCache.delete(providerId); else listCache.clear();
 }
 
-module.exports = { resolveContextWindow, learnFromError, isContextOverflow, parseOverflow, contextFromEntry, fromTable, clearCache };
+module.exports = { resolveContextWindow, learnFromError, isContextOverflow, parseOverflow, contextFromEntry, fromTable, clearCache, isDynamic };

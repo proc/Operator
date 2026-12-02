@@ -5,18 +5,23 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' voskmodel: data:; font-src 'self' data:">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Operator</title>
+  <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div id="app" class="app">
     <aside id="sidebar" class="sidebar">
-      <div class="sidebar-top drag"></div>
+      <div class="sidebar-top drag">
+        <div id="area-tabs" class="area-tabs" role="tablist" aria-label="Chat or Code">
+          <button role="tab" data-area="chat" title="Chat: conversations outside your projects"></button>
+          <button role="tab" data-area="code" title="Code: sessions that work in a project folder"></button>
+        </div>
+      </div>
       <div class="sidebar-nav">
         <button id="new-session" class="nav-row" title="New session (⌘N)"></button>
+        <button id="new-chat" class="nav-row" title="New chat (⇧⌘N): a conversation outside any project, without the coding tools"></button>
         <button id="open-scheduled" class="nav-row" title="Scheduled tasks"></button>
-        <label class="nav-row search-row" title="Search sessions">
-          <input id="session-search" placeholder="Search" spellcheck="false" autocomplete="off">
-        </label>
+        <button id="open-search" class="nav-row search-row" title="Search chats, sessions, projects and scheduled tasks (⌘K)"></button>
       </div>
       <nav id="session-list" class="session-list"></nav>
       <div class="sidebar-bottom">
@@ -32,40 +37,48 @@
         <div class="header-spacer"></div>
         <button id="view-btn" class="chip no-drag view-btn" title="Transcript view"></button>
         <button id="workspace-chip" class="chip no-drag" title="Change workspace folder"></button>
+        <button id="toggle-browser" class="btn btn-icon no-drag" title="Browser (⌘⇧B)"></button>
         <button id="toggle-inspector" class="btn btn-icon no-drag" title="Toggle inspector (⌘I)"></button>
       </header>
 
       <section id="transcript-wrap" class="transcript-wrap">
         <div id="transcript" class="transcript"></div>
+        <div id="status-line" class="status-line hidden"></div>
         <button id="jump-bottom" class="jump-bottom hidden">↓ Jump to latest</button>
       </section>
 
+      <section id="sub-view" class="sub-view hidden" aria-label="Sub-agent transcript">
+        <div id="sub-bar" class="sub-bar"></div>
+        <div id="sub-scroll" class="transcript-wrap sub-scroll"><div id="sub-transcript" class="transcript"></div></div>
+      </section>
+
       <footer class="composer-wrap">
-        <div id="task-dock" class="task-dock hidden"></div>
-        <div id="status-line" class="status-line hidden"></div>
         <div id="queue-line" class="queue-line hidden"></div>
         <div class="composer" id="composer">
           <div id="attachments" class="attachments"></div>
-          <textarea id="input" rows="1" placeholder="Ask Operator to build, fix, or explain anything…  (/ for commands, @ to mention files)" spellcheck="true"></textarea>
-          <span id="suggest-hint" class="suggest-hint hidden"><kbd>Tab</kbd> to use suggestion</span>
-          <div id="popup" class="popup hidden"></div>
-          <div class="composer-bar">
+          <div class="composer-row">
             <button id="attach-btn" class="btn btn-icon btn-ghost" title="Add files, images or folders"></button>
-            <button id="mic-btn" class="btn btn-icon btn-ghost mic-btn" title="Dictate (⌘⇧D)"></button>
+            <textarea id="input" rows="1" placeholder="Ask anything, / for commands, @ for files" spellcheck="true"></textarea>
+            <span id="suggest-hint" class="suggest-hint hidden"><kbd>Tab</kbd> to use suggestion</span>
             <span id="rec-status" class="rec-status hidden"></span>
-            <div id="connector-chips" class="connector-chips"></div>
-            <div class="spacer"></div>
-            <button id="model-btn" class="ctl-btn" title="Model"></button>
-            <button id="effort-btn" class="ctl-btn ctl-dim" title="Thinking level"></button>
-            <button id="mode-btn" class="ctl-btn" title="Approval mode (⇧Tab to cycle)"></button>
-            <div id="ctx-meter" class="ctx-meter" title="Context used"></div>
+            <button id="mic-btn" class="btn btn-icon btn-ghost mic-btn" title="Dictate (⌘⇧D)"></button>
             <button id="send-btn" class="send-btn" title="Send (Enter)"></button>
           </div>
+          <div id="popup" class="popup hidden"></div>
         </div>
-        <div id="bg-line" class="bg-panel hidden"></div>
+        <div class="composer-meta">
+          <button id="mode-btn" class="ctl-btn" title="Approval mode (⇧Tab to cycle)"></button>
+          <div id="connector-chips" class="connector-chips"></div>
+          <div class="spacer"></div>
+          <button id="model-btn" class="ctl-btn" title="Model"></button>
+          <button id="effort-btn" class="ctl-btn ctl-dim" title="Thinking level"></button>
+          <div id="ctx-meter" class="ctx-meter" title="Context used"></div>
+        </div>
       </footer>
     </main>
 
+    <div id="browser-resizer" class="resizer"></div>
+    <section id="browser-pane" class="browser-pane"></section>
     <div id="inspector-resizer" class="resizer"></div>
     <aside id="inspector" class="inspector"></aside>
   </div>

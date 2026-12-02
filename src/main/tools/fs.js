@@ -2,6 +2,7 @@
 const fs = require('fs/promises');
 const path = require('path');
 const { unifiedDiff } = require('../diff');
+const documents = require('../documents');
 
 const MAX_READ_LINES = 2000;
 const MAX_LINE_LEN = 2000;
@@ -29,7 +30,7 @@ const readFile = {
   name: 'read_file',
   kind: 'read',
   description:
-    'Read a file from the filesystem. Returns contents with line numbers (cat -n style). By default reads up to 2000 lines; use offset/limit for large files. Images (png/jpg/gif/webp) are returned visually. Always read a file before editing it.',
+    'Read a file from the filesystem. Returns contents with line numbers (cat -n style). By default reads up to 2000 lines; use offset/limit for large files. Images (png/jpg/gif/webp) are returned visually. PDF, Word, Excel, PowerPoint and OpenDocument files are returned as their text. Always read a file before editing it.',
   parameters: {
     type: 'object',
     properties: {
@@ -51,9 +52,16 @@ const readFile = {
       return { content: `Image ${rel(ctx, abs)} (${st.size} bytes)`, image: `data:${IMAGE_EXT[ext]};base64,${b64}` };
     }
     if (st.size > 20 * 1024 * 1024 && !args.limit) throw new Error(`File is ${(st.size / 1e6).toFixed(1)}MB; pass offset/limit or use grep.`);
-    const buf = await fs.readFile(abs);
-    if (await isBinary(buf)) return { content: `Binary file ${rel(ctx, abs)} (${st.size} bytes) — not shown.` };
-    ctx.fileState.set(abs, st.mtimeMs);
+    let buf = await fs.readFile(abs);
+    let doc = null;
+    if (documents.isDocument(abs) || documents.LEGACY[ext]) {
+      // Documents are read as their text. They are not marked as read: edit_file can't change them.
+      try { doc = documents.extractText(buf, ext); } catch (e) { return { content: `Could not read ${rel(ctx, abs)}: ${e.message}.`, isError: true }; }
+      buf = Buffer.from(doc.text);
+    } else {
+      if (await isBinary(buf)) return { content: `Binary file ${rel(ctx, abs)} (${st.size} bytes) — not shown.` };
+      ctx.fileState.set(abs, st.mtimeMs);
+    }
     const lines = buf.toString('utf8').split('\n');
     const start = Math.max(1, args.offset || 1);
     const limit = Math.max(1, Math.min(args.limit || MAX_READ_LINES, 10000));
@@ -65,6 +73,7 @@ const readFile = {
     if (!buf.length) out = '<file is empty>';
     const remaining = lines.length - (start - 1 + slice.length);
     if (remaining > 0) out += `\n\n[${remaining} more lines; continue with offset=${start + slice.length}]`;
+    if (doc) out = `[Text extracted from ${doc.kind.toUpperCase()} file ${rel(ctx, abs)}; layout and images are not shown]\n${out}`;
     return { content: out, meta: { lines: slice.length, total: lines.length } };
   },
 };

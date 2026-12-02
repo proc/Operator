@@ -2,6 +2,7 @@
 // Attachments: files, images and folders added to a message.
 const fs = require('fs/promises');
 const path = require('path');
+const documents = require('./documents');
 
 const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
 const MAX_IMAGE = 8 * 1024 * 1024;
@@ -60,6 +61,18 @@ async function expand(text, attachments = [], { cwd } = {}) {
     if (a.kind === 'file') {
       try {
         const st = await fs.stat(a.path);
+        if (documents.isDocument(a.path)) {
+          // PDF and Office files: include their text, or point at read_file when it is long.
+          let text;
+          try { text = documents.extractText(await fs.readFile(a.path), path.extname(a.path)).text; } catch (e) { blocks.push(`<file path="${show(a.path)}">\n(Could not read this document: ${e.message}.)\n</file>`); continue; }
+          if (text.length > MAX_TEXT || text.length > budget) {
+            blocks.push(`<file path="${show(a.path)}" size="${st.size}">\n(A long document: ${text.split('\n').length} lines of text. Read it with read_file using offset/limit.)\n</file>`);
+            continue;
+          }
+          budget -= text.length;
+          blocks.push(`<file path="${show(a.path)}" note="text extracted from the document">\n${text}\n</file>`);
+          continue;
+        }
         if (st.size > MAX_TEXT || st.size > budget) {
           blocks.push(`<file path="${show(a.path)}" size="${st.size}">\n(File too large to include inline. Read it with read_file using offset/limit, or grep.)\n</file>`);
           continue;

@@ -57,9 +57,15 @@ function isInside(root, p) {
  * Decide what to do with a tool call.
  * @returns {'allow'|'ask'|'deny'}
  */
-function decide({ mode, tool, args, cwd, sessionRules }) {
+function decide({ mode, tool, args, cwd, sessionRules, site }) {
   const kind = tool.kind || 'read';
   if (kind === 'read' || kind === 'meta') return 'allow';
+  // The built-in browser: opening or acting on a page is approved per site (origin).
+  if (kind === 'browse') {
+    if (mode === 'plan') return 'deny';
+    if (mode === 'bypass' || !site) return 'allow'; // no site: about:blank, or a page that isn't http(s)
+    return siteAllowed(sessionRules, site) ? 'allow' : 'ask';
+  }
   // Sending on the user's behalf (e.g. email) is always confirmed, whatever the mode or rules.
   if (kind === 'send') return mode === 'plan' ? 'deny' : 'ask';
   // Scheduled tasks run later with nobody watching: confirmed one at a time (Bypass excepted), never by a rule.
@@ -91,8 +97,14 @@ function matchesRules(rules, toolName, args) {
   });
 }
 
+/** Sites the user said the browser may always use: rules { tool: 'browser', origin }. */
+function siteAllowed(rules, site) {
+  return Array.isArray(rules) && rules.some((r) => r.tool === 'browser' && r.origin === site);
+}
+
 /** Suggest a rule for "always allow" based on a call. */
-function suggestRule(toolName, args) {
+function suggestRule(toolName, args, site) {
+  if (site) return { tool: 'browser', origin: site };
   if (toolName === 'bash') {
     const words = String((args && args.command) || '').trim().split(/\s+/);
     const prefix = words[0] && ['npm', 'pnpm', 'yarn', 'git', 'cargo', 'go', 'make', 'python', 'python3', 'node', 'npx', 'bun', 'uv', 'pip'].includes(words[0]) && words[1] && !words[1].startsWith('-')
@@ -103,4 +115,4 @@ function suggestRule(toolName, args) {
   return { tool: toolName };
 }
 
-module.exports = { MODES, decide, isReadOnlyCommand, isInside, suggestRule, matchesRules };
+module.exports = { MODES, decide, isReadOnlyCommand, isInside, suggestRule, matchesRules, siteAllowed };

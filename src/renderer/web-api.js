@@ -52,8 +52,9 @@
   connect();
 
   // A folder on the computer running Operator, typed in (there's no folder picker over the web).
-  const askFolder = () => {
-    const p = prompt('Folder on the computer running Operator (full path, e.g. ~/src/app):');
+  // `gone` is a project whose folder no longer exists: the question says so.
+  const askFolder = (_id, gone) => {
+    const p = prompt(`${gone?.missing ? `The folder for “${gone.name}” no longer exists (${gone.cwd}). Choose a different workspace folder.\n\n` : ''}Folder on the computer running Operator (full path, e.g. ~/src/app):`);
     return Promise.resolve(p && p.trim() ? p.trim() : null);
   };
   const desktopOnly = () => Promise.reject(new Error('Only available in the Operator app on the computer itself'));
@@ -65,7 +66,7 @@
       update: (patch) => call('config:update', patch),
       setApiKey: (providerId, key) => call('config:setApiKey', providerId, key),
     },
-    models: { list: (providerId) => call('models:list', providerId), contextWindow: (providerId, model, opts) => call('models:contextWindow', providerId, model, opts) },
+    models: { list: (providerId) => call('models:list', providerId), contextWindow: (providerId, model, opts) => call('models:contextWindow', providerId, model, opts), setContextWindow: (providerId, model, n) => call('models:setContextWindow', providerId, model, n) },
     provider: { test: (p) => call('provider:test', p) },
     anthropic: {
       status: () => call('anthropic:status'),
@@ -95,6 +96,7 @@
       starters: (cwd) => call('workspace:starters', cwd),
     },
     sessions: { list: () => call('sessions:list') },
+    search: { query: (q, opts) => call('search:query', q, opts) },
     files: {
       stat: (cwd, paths) => call('files:stat', cwd, paths),
       read: (cwd, p) => call('files:read', cwd, p),
@@ -109,7 +111,7 @@
       pickFolder: askFolder,
       remove: (id) => call('project:remove', id),
     },
-    session: Object.fromEntries(['create', 'load', 'update', 'delete', 'move', 'send', 'abort', 'cancelJob', 'jobDetail', 'retry', 'rewindInfo', 'rewind', 'fork', 'clearQueue', 'compact', 'context', 'init', 'revert', 'fileDiff', 'refreshContextWindow', 'suggest', 'clear', 'export']
+    session: Object.fromEntries(['create', 'load', 'update', 'delete', 'move', 'send', 'abort', 'cancelJob', 'jobDetail', 'subagent', 'messageSubagent', 'stopSubagent', 'deleteSubagent', 'renameSubagent', 'clearSubagents', 'retry', 'resumeTasks', 'rewindInfo', 'rewind', 'fork', 'clearQueue', 'compact', 'context', 'init', 'revert', 'fileDiff', 'refreshContextWindow', 'suggest', 'clear', 'export']
       .map((k) => [k, (...a) => call(`session:${k}`, ...a)])),
     permission: { respond: (requestId, answer) => call('permission:respond', requestId, answer) },
     attachments: { pick: desktopOnly, resolve: (paths) => call('attachments:resolve', paths) },
@@ -149,6 +151,24 @@
       preview: (schedule) => call('scheduled:preview', schedule),
     },
     app: { info: () => call('app:info') },
+    // The pane's page lives in the desktop app; here it is shown as snapshots, with clicks sent back.
+    browser: {
+      state: () => call('browser:state'),
+      setRect: async () => true,
+      setVisible: async () => true,
+      setOccluded: async () => true,
+      navigate: (url, tab) => call('browser:navigate', url, tab),
+      history: (dir) => call('browser:history', dir),
+      newTab: (url) => call('browser:newTab', url),
+      select: (id) => call('browser:select', id),
+      close: (id) => call('browser:close', id),
+      devtools: async () => true,
+      snapshot: () => call('browser:snapshot'),
+      clickAt: (fx, fy) => call('browser:clickAt', fx, fy),
+      importSources: desktopOnly,
+      importCookies: desktopOnly,
+      clearData: desktopOnly,
+    },
     pathForFile: () => null,
     on: (channel, fn) => {
       if (!listeners.has(channel)) listeners.set(channel, new Set());

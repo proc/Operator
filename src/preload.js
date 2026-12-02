@@ -13,7 +13,7 @@ contextBridge.exposeInMainWorld('api', {
     update: (patch) => call('config:update', patch),
     setApiKey: (providerId, key) => call('config:setApiKey', providerId, key),
   },
-  models: { list: (providerId) => call('models:list', providerId), contextWindow: (providerId, model, opts) => call('models:contextWindow', providerId, model, opts) },
+  models: { list: (providerId) => call('models:list', providerId), contextWindow: (providerId, model, opts) => call('models:contextWindow', providerId, model, opts), setContextWindow: (providerId, model, n) => call('models:setContextWindow', providerId, model, n) },
   provider: { test: (p) => call('provider:test', p) },
   anthropic: {
     status: () => call('anthropic:status'),
@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('api', {
     starters: (cwd) => call('workspace:starters', cwd),
   },
   sessions: { list: () => call('sessions:list') },
+  search: { query: (q, opts) => call('search:query', q, opts) },
   files: {
     stat: (cwd, paths) => call('files:stat', cwd, paths),
     read: (cwd, p) => call('files:read', cwd, p),
@@ -64,9 +65,16 @@ contextBridge.exposeInMainWorld('api', {
     delete: (id) => call('session:delete', id),
     move: (id, projectId) => call('session:move', id, projectId),
     send: (id, content, opts) => call('session:send', id, content, opts),
+    resumeTasks: (id) => call('session:resumeTasks', id),
     abort: (id) => call('session:abort', id),
     cancelJob: (id, jobId) => call('session:cancelJob', id, jobId),
     jobDetail: (id, jobId) => call('session:jobDetail', id, jobId),
+    subagent: (id, subId) => call('session:subagent', id, subId),
+    messageSubagent: (id, subId, text) => call('session:messageSubagent', id, subId, text),
+    stopSubagent: (id, subId) => call('session:stopSubagent', id, subId),
+    deleteSubagent: (id, subId) => call('session:deleteSubagent', id, subId),
+    renameSubagent: (id, subId, label) => call('session:renameSubagent', id, subId, label),
+    clearSubagents: (id) => call('session:clearSubagents', id),
     retry: (id, opts) => call('session:retry', id, opts),
     rewindInfo: (id, msgId) => call('session:rewindInfo', id, msgId),
     rewind: (id, msgId, opts) => call('session:rewind', id, msgId, opts),
@@ -77,7 +85,7 @@ contextBridge.exposeInMainWorld('api', {
     init: (id) => call('session:init', id),
     revert: (id, paths) => call('session:revert', id, paths),
     fileDiff: (id, file) => call('session:fileDiff', id, file),
-    refreshContextWindow: (id) => call('session:refreshContextWindow', id),
+    refreshContextWindow: (id, opts) => call('session:refreshContextWindow', id, opts),
     suggest: (id) => call('session:suggest', id),
     clear: (id) => call('session:clear', id),
     export: (id) => call('session:export', id),
@@ -126,9 +134,26 @@ contextBridge.exposeInMainWorld('api', {
     preview: (schedule) => call('scheduled:preview', schedule),
   },
   app: { info: () => call('app:info') },
+  browser: {
+    state: () => call('browser:state'),
+    setRect: (r) => call('browser:setRect', r),
+    setVisible: (v) => call('browser:setVisible', v),
+    setOccluded: (v) => call('browser:setOccluded', v),
+    navigate: (url, tab) => call('browser:navigate', url, tab),
+    history: (dir) => call('browser:history', dir),
+    newTab: (url) => call('browser:newTab', url),
+    select: (id) => call('browser:select', id),
+    close: (id) => call('browser:close', id),
+    devtools: () => call('browser:devtools'),
+    snapshot: () => call('browser:snapshot'),
+    clickAt: (fx, fy) => call('browser:clickAt', fx, fy),
+    importSources: () => call('browser:importSources'),
+    importCookies: (sourceId, domain) => call('browser:importCookies', sourceId, domain),
+    clearData: () => call('browser:clearData'),
+  },
   pathForFile: (file) => { try { return webUtils.getPathForFile(file); } catch { return null; } },
   on: (channel, fn) => {
-    const allowed = ['agent:event', 'menu', 'mcp:status', 'voice:progress', 'localnet', 'scheduled', 'scheduled:started', 'scheduled:open'];
+    const allowed = ['agent:event', 'menu', 'mcp:status', 'voice:progress', 'localnet', 'scheduled', 'scheduled:started', 'scheduled:open', 'browser'];
     if (!allowed.includes(channel)) throw new Error('channel not allowed');
     const h = (_e, payload) => fn(payload);
     ipcRenderer.on(channel, h);

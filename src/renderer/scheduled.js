@@ -50,6 +50,7 @@ const localInput = (d) => { const p = (n) => String(n).padStart(2, '0'); return 
  * @param {(id: string) => void} o.openSession
  * @param o.modes, o.efforts             permission modes and effort levels ({ id, label/long })
  * @param {object} [o.draft]             open the editor on a new task prefilled with this
+ * @param {string} [o.editId]            open the editor on this task
  */
 export function openScheduled(o) {
   const { api, toast } = o;
@@ -316,7 +317,8 @@ export function openScheduled(o) {
 
   api.scheduled.list().then((list) => {
     tasks = list;
-    if (o.draft) edit(null, o.draft); else render();
+    const task = o.editId && tasks.find((t) => t.id === o.editId);
+    if (task) edit(task); else if (o.draft) edit(null, o.draft); else render();
   }).catch((e) => toast(e.message, true));
   add(body, h('div.insp-empty', 'Loading…'));
 }

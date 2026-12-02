@@ -31,10 +31,12 @@ function gitInfo(cwd) {
   } catch { return 'Not a git repository (or git unavailable).'; }
 }
 
-function projectInstructions(cwd) {
+/** `chat`: only the user's own file; a chat has no project folder to read instructions from. */
+function projectInstructions(cwd, { chat = false } = {}) {
   const found = [];
   const global = readIf(path.join(os.homedir(), '.operator', 'AGENTS.md'));
   if (global) found.push(`# User instructions (~/.operator/AGENTS.md)\n${global}`);
+  if (chat) return found.join('\n\n');
   // Walk from cwd up to filesystem root / home, nearest file wins priority (listed last).
   const dirs = [];
   let d = path.resolve(cwd);
@@ -53,9 +55,10 @@ function projectInstructions(cwd) {
   return found.join('\n\n');
 }
 
-function buildSystemPrompt({ cwd, mode, customInstructions, toolNames, subagent, mcpInstructions, connectorPrompts }) {
+function buildSystemPrompt({ cwd, chat, mode, customInstructions, toolNames, subagent, mcpInstructions, connectorPrompts }) {
   const now = new Date();
   const parts = [];
+  if (chat) return buildChatPrompt({ mode, customInstructions, toolNames, mcpInstructions, connectorPrompts, now });
   parts.push(
     subagent
       ? `You are a sub-agent of Operator, launched to complete a focused task autonomously. Work efficiently with the available tools, then reply with a concise, complete report of your findings or results — that report is the only thing the parent agent will see.`
@@ -75,6 +78,7 @@ function buildSystemPrompt({ cwd, mode, customInstructions, toolNames, subagent,
 - Do not commit or push unless the user asks.
 - For broad research that would flood your context, delegate to the task tool (sub-agent) when available.
 - When done, give a short summary of what changed and anything left unverified.`);
+  if (toolNames?.includes('deep_research')) parts.push('For a question that needs current facts from the web, use web_search and web_fetch. When the user asks to research something or wants a thorough, sourced answer, call deep_research alone with their question.');
   if (mode === 'plan') {
     parts.push(`# Plan mode is ACTIVE
 You may only use read-only tools. Do not modify files or run mutating commands. Research the codebase, then present a clear, step-by-step implementation plan for the user to approve.`);
@@ -91,6 +95,27 @@ ${gitInfo(cwd)}`;
   for (const c of connectorPrompts || []) parts.push(c);
   const proj = projectInstructions(cwd);
   if (proj) parts.push(`# Instructions from the user's files (follow these; they override defaults)\n\n${proj}`);
+  if (customInstructions?.trim()) parts.push(`# Custom instructions from settings\n${customInstructions.trim()}`);
+  return parts.join('\n\n');
+}
+
+/** A chat session: a conversation with no project folder and no coding tools. */
+function buildChatPrompt({ mode, customInstructions, toolNames, mcpInstructions, connectorPrompts, now }) {
+  const parts = [];
+  parts.push(`You are Operator, a helpful assistant in a desktop chat. The user is here to talk something through: questions, writing, analysis, ideas, plans, or code they paste in. Answer directly and well.`);
+  parts.push(`# How to work
+- Be concise and direct. Match the length of your answer to the question. Use GitHub-flavored markdown, with fenced code blocks for code.
+- This chat is not connected to a project folder: you cannot read or change files or run commands. Work with what the user pastes or attaches. If they want work done in their code, tell them to start a session in a project.
+- Never invent facts, quotes, sources or results. If you don't know or can't check, say so.`);
+  if (toolNames?.includes('web_search')) parts.push(`For a question that needs current facts from the web, use web_search and web_fetch.${toolNames.includes('deep_research') ? ' When the user asks to research something or wants a thorough, sourced answer, call deep_research alone with their question.' : ''}`);
+  if (mode === 'plan') parts.push(`# Plan mode is ACTIVE\nYou may only use read-only tools. Do not take actions that change anything; present what you would do for the user to approve.`);
+  parts.push(`# Environment\nPlatform: ${process.platform}\nDate: ${now.toISOString().slice(0, 10)}`);
+  if (toolNames?.length) parts.push(`Available tools: ${toolNames.join(', ')}`);
+  const mcp = mcpSection(mcpInstructions);
+  if (mcp) parts.push(mcp);
+  for (const c of connectorPrompts || []) parts.push(c);
+  const user = projectInstructions(null, { chat: true });
+  if (user) parts.push(`# Instructions from the user's files (follow these; they override defaults)\n\n${user}`);
   if (customInstructions?.trim()) parts.push(`# Custom instructions from settings\n${customInstructions.trim()}`);
   return parts.join('\n\n');
 }

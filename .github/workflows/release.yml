@@ -1,0 +1,116 @@
+# Builds Operator when a version tag is pushed and attaches the installers to a draft GitHub release.
+#
+#   npm version 0.2.0 -m "Release %s"
+#   git push origin main --follow-tags
+#
+# Then review the draft under Releases and publish it. "Run workflow" (manual) builds the same
+# files as workflow artifacts without making a release.
+#
+# Optional repository secrets (Settings → Secrets and variables → Actions):
+#   GOOGLE_OAUTH_JSON, GITHUB_OAUTH_JSON  contents of google-oauth.json / github-oauth.json, bundled
+#                                         into the app so the Google and GitHub connectors can sign in.
+#   CSC_LINK, CSC_KEY_PASSWORD            a Developer ID certificate (base64 .p12) and its password; without
+#                                         them the Mac app is ad-hoc signed (scripts/adhoc-sign.js).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-14
+            script: dist
+            files: |
+              dist/*.dmg
+          - name: Windows x64
+            os: windows-latest
+            script: dist:win
+            files: |
+              dist/*.exe
+              dist/*.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(node -p "require('./package.json').version")"
+          if [ "$want" != "$have" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $have. Use npm version to bump and tag together."
+            exit 1
+          fi
+
+      - name: Install
+        run: npm ci
+
+      - name: Test
+        if: runner.os == 'macOS'
+        run: npm test
+
+      - name: Add OAuth client files
+        shell: bash
+        env:
+          GOOGLE_OAUTH_JSON: ${{ secrets.GOOGLE_OAUTH_JSON }}
+          GITHUB_OAUTH_JSON: ${{ secrets.GITHUB_OAUTH_JSON }}
+        run: |
+          if [ -n "$GOOGLE_OAUTH_JSON" ]; then printf '%s' "$GOOGLE_OAUTH_JSON" > google-oauth.json; echo "google-oauth.json added"; fi
+          if [ -n "$GITHUB_OAUTH_JSON" ]; then printf '%s' "$GITHUB_OAUTH_JSON" > github-oauth.json; echo "github-oauth.json added"; fi
+
+      - name: Build
+        run: npm run ${{ matrix.script }} -- --publish never
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          # Without a certificate, don't let electron-builder look for one in the runner's keychain.
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.CSC_LINK != '' }}
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: operator-${{ runner.os }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l out
+          gh release create "$GITHUB_REF_NAME" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Operator ${GITHUB_REF_NAME#v}" \
+            --generate-notes \
+            --draft

@@ -11,13 +11,19 @@ const { buildSystemPrompt, projectInstructions, mcpSection, COMPACT_PROMPT } = r
 const permissions = require('./permissions');
 const repair = require('./repair');
 const { Jobs, describeJob } = require('./jobs');
+const subagents = require('./subagents');
+const { describeActivity } = require('./activity');
+const { isChat } = require('./chat');
+const { folderExists, missingFolderMessage } = require('./projects');
 const { readFile, writeFile, editFile, listDir } = require('./tools/fs');
 const { glob, grep } = require('./tools/search');
 const { bash, bashOutput, killShell, killTree } = require('./tools/shell');
 const { webFetch, todoWrite } = require('./tools/misc');
 
+const { makeWebSearchTool, makeDeepResearchTool } = require('./tools/research');
 const BUILTIN_TOOLS = [readFile, listDir, glob, grep, editFile, writeFile, bash, bashOutput, killShell, webFetch, todoWrite];
 const MAX_TURNS = 250;
+const MAX_OVERFLOW_RETRIES = 2; // compact-and-retry attempts per run when a request is too big
 const TODO_STALE_STEPS = 6; // steps without a todo_write before reminding the model
 const uid = () => crypto.randomBytes(6).toString('hex');
 
@@ -135,6 +141,22 @@ function clip(s, max) {
   return s.slice(0, head) + `\n…[${s.length - max} chars omitted]…\n` + s.slice(-(max - head));
 }
 
+/**
+ * Shorten a sub-agent's old tool output in place (all but the last two results) so its request fits.
+ * Returns whether anything was cut.
+ */
+function trimToolOutput(messages) {
+  const tools = messages.filter((m) => m.role === 'tool');
+  let cut = false;
+  for (const m of tools.slice(0, -2)) {
+    const t = typeof m.content === 'string' ? m.content : textOfContent(m.content);
+    if (t.length <= 2000) continue;
+    m.content = `${t.slice(0, 1500)}\n…[${(t.length - 1500).toLocaleString()} characters cut to fit the context window]`;
+    cut = true;
+  }
+  return cut;
+}
+
 /** Render messages as compact plain-text transcript entries for summarization. */
 function transcriptEntries(msgs) {
   const out = [];
@@ -165,8 +187,9 @@ class Agent {
    * @param {() => void} o.persist
    * @param {object} [o.mcp]          MCPManager
    */
-  constructor({ session, getConfig, emit, requestPermission, persist, mcp, connectors, scheduled }) {
+  constructor({ session, getConfig, emit, requestPermission, persist, mcp, connectors, scheduled, browser, onLearnedContext }) {
     this.session = session;
+    this.onLearnedContext = onLearnedContext;
     this.getConfig = getConfig;
     this._emit = emit;
     this.requestPermission = requestPermission;
@@ -174,12 +197,14 @@ class Agent {
     this.mcp = mcp;
     this.connectors = connectors;
     this.scheduled = scheduled; // scheduled-task tools ({ tools(session) }), main agent only
+    this.browser = browser; // built-in browser tools ({ tools(), prompt }), main agent only
     this.running = false;
     this.queue = [];
     this.abortController = null;
     this.fileState = new Map();
     this.shells = new Map();
-    this.jobs = new Jobs({ onChange: (jobs) => this.emit('jobs', { jobs }), onFinish: (job) => this.onJobFinished(job) });
+    this.liveSubs = new Map(); // sub-agent record id -> its job (see subagents.js)
+    this.jobs = new Jobs({ onChange: (jobs) => { this.syncSubagents(); this.emit('jobs', { jobs, subagents: this.subagentList() }); }, onFinish: (job) => this.onJobFinished(job) });
     this.jobNotices = []; // finished background jobs to tell the model about
     this.deltaBuf = null;
     this.deltaTimer = null;
@@ -204,7 +229,15 @@ class Agent {
     return m;
   }
   contextWindow() {
-    return Number(this.ctxWindow || this.getConfig().contextWindow || 128000);
+    let w = Number(this.ctxWindow || this.getConfig().contextWindow || 128000);
+    // A request bigger than the reported window went through: the report is wrong, so it can't be the limit.
+    const fit = this.provenFit;
+    if (fit && fit.tokens > w && this.ctxSource !== 'override') {
+      let key = ''; try { key = `${this.provider().id}|${this.model()}`; } catch {}
+      if (fit.key === key) w = Math.max(fit.tokens, Number(this.getConfig().contextWindow || 128000));
+    }
+    // After a request overflowed a limit nobody reported, plan with what actually failed.
+    return this.overflowCap && this.overflowCap < w ? this.overflowCap : w;
   }
 
   /** Auto-detect the model's context window (cached per provider/model). */
@@ -213,6 +246,7 @@ class Agent {
     try { provider = this.provider(); model = this.model(); } catch { return; }
     const r = await models.resolveContextWindow(provider, model, { fresh }).catch(() => ({ contextWindow: null, source: 'unknown' }));
     const changed = r.contextWindow !== this.ctxWindow || r.source !== this.ctxSource;
+    if (r.contextWindow !== this.ctxWindow) this.overflowCap = null; // a different model or a newly learned limit
     this.ctxWindow = r.contextWindow;
     this.ctxSource = r.contextWindow ? r.source : 'fallback';
     this.session.contextWindow = this.contextWindow();
@@ -222,17 +256,31 @@ class Agent {
 
   allTools({ subagent = false } = {}) {
     const cfg = this.getConfig();
-    let tools = [...BUILTIN_TOOLS];
+    // A chat has no project to work in: no file, shell, sub-agent, scheduling or browser tools.
+    const chat = isChat(this.session);
+    let tools = chat ? [webFetch] : [...BUILTIN_TOOLS];
     // The task list belongs to the main agent; a sub-agent writing it would clobber the user's view.
     if (subagent) tools = tools.filter((t) => t.name !== 'todo_write');
-    if (!subagent && cfg.enableSubagents !== false) tools.push(this.taskTool());
-    if (!subagent) tools.push(...this.jobTools());
+    if (!chat && !subagent && cfg.enableSubagents !== false) tools.push(this.taskTool());
+    if (!chat && !subagent) tools.push(...this.jobTools());
     if (this.mcp) tools.push(...this.mcp.tools());
     if (this.connectors) tools.push(...this.connectors.tools(this.session, { subagent }));
-    if (this.scheduled && !subagent) tools.push(...this.scheduled.tools(this.session));
+    if (!chat && this.scheduled && !subagent) tools.push(...this.scheduled.tools(this.session));
+    if (!chat && this.browser && !subagent && cfg.enableBrowser !== false) tools.push(...this.browser.tools());
+    if (cfg.enableResearch !== false) {
+      tools.push(makeWebSearchTool(this.getConfig));
+      if (!subagent) tools.push(makeDeepResearchTool(this));
+    }
     if (cfg.disabledTools?.length) tools = tools.filter((t) => !cfg.disabledTools.includes(t.name));
     if (this.session.mode === 'plan') tools = tools.filter((t) => t.kind === 'read' || t.kind === 'meta' || t.kind === 'network' || t.name === 'task');
     return tools;
+  }
+
+  /** Connector guidance, plus the browser's when its tools are on. */
+  extraPrompts(tools) {
+    const out = [...(this.connectors?.prompts(this.session) || [])];
+    if (this.browser?.prompt && tools.some((t) => t.browser)) out.push(this.browser.prompt);
+    return out;
   }
 
   toolSchemas(tools) {
@@ -270,8 +318,8 @@ class Agent {
     const builtin = tools.filter((t) => !t.name.startsWith('mcp__') && !t.connector).map((t) => ({ name: t.name, tokens: schema(t) }));
     const connectorTools = tools.filter((t) => t.connector).map((t) => ({ name: t.name, tokens: schema(t) }));
     const mcpTools = tools.filter((t) => t.name.startsWith('mcp__')).map((t) => { const [, server, ...rest] = t.name.split('__'); return { name: rest.join('__'), server, tokens: schema(t) }; });
-    const system = buildSystemPrompt({ cwd: this.session.cwd, mode: this.session.mode, customInstructions: cfg.customInstructions, toolNames: tools.map((t) => t.name), mcpInstructions: this.mcpInstructions(tools), connectorPrompts: this.connectors?.prompts(this.session) || [] });
-    const project = projectInstructions(this.session.cwd);
+    const system = buildSystemPrompt({ cwd: this.session.cwd, chat: isChat(this.session), mode: this.session.mode, customInstructions: cfg.customInstructions, toolNames: tools.map((t) => t.name), mcpInstructions: this.mcpInstructions(tools), connectorPrompts: this.extraPrompts(tools) });
+    const project = projectInstructions(this.session.cwd, { chat: isChat(this.session) });
     let projectTok = project ? tok(project) + 20 : 0;
     let customTok = cfg.customInstructions?.trim() ? tok(cfg.customInstructions.trim()) + 8 : 0;
     const mcpInstr = this.mcpInstructions(tools);
@@ -386,6 +434,7 @@ class Agent {
   }
 
   dispose() {
+    this.disposed = true; // the session is going away: nothing more is saved for it
     this.abort();
     this.jobs.cancelAll();
     for (const s of this.shells.values()) killTree(s.proc);
@@ -395,7 +444,11 @@ class Agent {
   async run() {
     if (this.running) return;
     this.running = true;
-    this.todosTouched = false; // only remind about a task list the agent used during this run
+    // A task list finished in an earlier run is done with: this run starts without one.
+    if (this.session.todos?.length && !this.openTodos().length) { this.session.todos = []; this.emit('todos', { todos: [] }); }
+    // Only remind about a task list the agent used during this run (a resumed list counts).
+    this.todosTouched = !!this.resumingTodos;
+    this.resumingTodos = false;
     this.failures = new Map(); // repeated identical tool failures this run
     this.turnsSinceTodo = 0; // steps since the task list was last updated
     this.abortController = new AbortController();
@@ -404,6 +457,7 @@ class Agent {
     this.clearSuggestion();
     this.status('Thinking…');
     try {
+      if (!folderExists(this.session.cwd)) throw new Error(missingFolderMessage(this.session.cwd));
       await this.loop(this.session.messages, { signal, depth: 0 });
     } catch (err) {
       runInfo.ok = false;
@@ -515,7 +569,7 @@ class Agent {
     const earlier = transcriptEntries(msgs.slice(Math.max(0, from - 6), from)).join('\n\n').slice(-3000);
     const transcript = transcriptEntries(run).join('\n\n');
     const clipped = transcript.length > 14000 ? transcript.slice(0, 4000) + '\n…\n' + transcript.slice(-10000) : transcript;
-    const prompt = `You are reviewing one turn of a coding-agent session to help the user continue.${earlier ? `\n\nEarlier context (for reference):\n${earlier}` : ''}
+    const prompt = `You are reviewing one turn of ${isChat(this.session) ? 'a chat with an AI assistant' : 'a coding-agent session'} to help the user continue.${earlier ? `\n\nEarlier context (for reference):\n${earlier}` : ''}
 
 The turn:
 ${clipped}
@@ -565,9 +619,24 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
   }
 
   /** Re-run the agent on the current history, optionally compacting first (used after errors). */
+  /** Tasks still to do: an unfinished list survives interrupted runs and restarts, and can be resumed. */
+  openTodos() { return (this.session.todos || []).filter((t) => t.status === 'pending' || t.status === 'in_progress'); }
+
+  /** Pick an unfinished task list back up: tell the model where it stands and carry on from there. */
+  resumeTodos() {
+    if (this.running) throw new Error('Wait for the agent to finish first.');
+    const open = this.openTodos();
+    if (!open.length) throw new Error('There are no unfinished tasks to resume.');
+    const mark = { completed: 'x', in_progress: '~', cancelled: '-', pending: ' ' };
+    const list = this.session.todos.map((t) => `[${mark[t.status] || ' '}] ${t.content}`).join('\n');
+    this.resumingTodos = true;
+    this.send(`Resume the task list from where it was left. It currently stands as ([x] done, [~] in progress, [ ] pending, [-] cancelled):\n${list}\n\nA task marked in progress may be half done: check its actual state before continuing. Work through the ${open.length} unfinished task${open.length === 1 ? '' : 's'} in order, and keep the list current with todo_write as you go.`, { display: 'Resume tasks' });
+    return true;
+  }
+
   async retry({ compact = false } = {}) {
     if (this.running) return false;
-    if (compact) await this.compact({ signal: new AbortController().signal, force: true });
+    if (compact) await this.compact({ signal: new AbortController().signal });
     this.run();
     return true;
   }
@@ -580,27 +649,37 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
 
   // ---------------------------------------------------------------- loop
 
-  async loop(messages, { signal, depth, onEvent }) {
+  async loop(messages, { signal, depth, onEvent, inbox = null }) {
     const cfg = this.getConfig();
     const sub = depth > 0;
     const ev = sub ? onEvent || (() => {}) : (t, p) => this.emit(t, p);
     let finalText = '';
-    let overflowRecovered = false;
+    let overflowTries = 0; // compact-and-retry attempts after a request didn't fit (main agent)
+    let trimmedForOverflow = false; // the same, for a sub-agent: old tool output is cut once
+    let compactFloor = null; // size right after this run's last compaction
     let todoNudged = false;
     for (let turn = 0; turn < MAX_TURNS; turn++) {
       if (!sub) await this.resolveContextWindow();
+      if (!sub && turn === 0) this.recheckedWindow = false;
       if (signal.aborted) throw signal.reason;
       if (!sub && this.queue.length) {
         for (const m of this.queue.splice(0)) { messages.push(m); ev('message', { message: m }); }
         this.emit('queued', { count: 0 });
       }
       if (!sub) this.deliverJobNotices(messages);
+      // The user messaged this sub-agent while it worked (see messageSubagent).
+      if (sub && inbox?.length) for (const m of inbox.splice(0)) { messages.push(m); ev('message', { message: m }); }
       if (!sub && cfg.autoCompact !== false) {
         const projected = Math.max(this.session.contextTokens || 0, estimateTokens(messages) + 4000);
-        if (projected > this.contextWindow() * (cfg.compactThreshold || 0.85)) await this.compact({ signal, midRun: true });
+        // Compact near the limit, but not again until the conversation has grown since the last
+        // compaction: a summary that is itself over the threshold must not be re-summarized every turn.
+        const grown = compactFloor == null || projected > compactFloor + Math.max(2000, this.contextWindow() * 0.1);
+        if (projected > this.contextWindow() * (cfg.compactThreshold || 0.85) && grown) {
+          if (await this.compact({ signal, midRun: true })) compactFloor = estimateTokens(messages) + 4000;
+        }
       }
       const tools = this.allTools({ subagent: sub });
-      const system = buildSystemPrompt({ cwd: this.session.cwd, mode: this.session.mode, customInstructions: cfg.customInstructions, toolNames: tools.map((t) => t.name), mcpInstructions: this.mcpInstructions(tools), connectorPrompts: this.connectors?.prompts(this.session) || [], subagent: sub });
+      const system = buildSystemPrompt({ cwd: this.session.cwd, chat: isChat(this.session), mode: this.session.mode, customInstructions: cfg.customInstructions, toolNames: tools.map((t) => t.name), mcpInstructions: this.mcpInstructions(tools), connectorPrompts: this.extraPrompts(tools), subagent: sub });
       const apiMessages = [{ role: 'system', content: system }, ...toApi(messages, { keepRaw: this.provider()?.type === 'anthropic' })];
       const assistantId = uid();
       if (!sub) this.status('Thinking…');
@@ -629,14 +708,32 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
         );
       } catch (err) {
         this.flushDeltas();
-        if (!sub && !signal.aborted && !overflowRecovered && this.looksLikeOversized(err, apiMessages)) {
-          // The request (probably) didn't fit: learn the real limit, compact, and retry once.
-          overflowRecovered = true;
-          const learned = models.learnFromError(provider, this.model(), err.message);
-          if (learned) await this.resolveContextWindow();
+        if (!signal.aborted && this.looksLikeOversized(err, apiMessages)) {
           ev('assistant:end', { id: assistantId, message: { role: 'assistant', content: null, _id: assistantId } });
-          this.addNotice(`Request failed (${err.message.slice(0, 120)})${learned ? ` — model limit is ${learned.contextWindow.toLocaleString()} tokens` : ''}. Compacting the conversation and retrying.`, 'info');
-          await this.compact({ signal, midRun: true, force: true });
+          if (sub) {
+            // A sub-agent can't compact the user's conversation; cut its own old tool output once.
+            if (!trimmedForOverflow && trimToolOutput(messages)) { trimmedForOverflow = true; continue; }
+            throw err;
+          }
+          const before = estimateTokens(messages);
+          const why = err.message.slice(0, 120);
+          if (overflowTries >= MAX_OVERFLOW_RETRIES) throw new Error(`The conversation still doesn't fit the model's context window after compacting ${overflowTries} times (${why}). Try /compact with instructions to keep less, start a new session, or pick a model with a larger context window.`);
+          overflowTries++;
+          const windowBefore = this.contextWindow();
+          const learned = models.learnFromError(provider, this.model(), err.message);
+          if (learned) { this.onLearnedContext?.(provider.id, this.model(), learned.contextWindow); await this.resolveContextWindow(); }
+          else if (overflowTries > 1 || models.isContextOverflow(err.message)) {
+            // The limit is real but unreported: assume it's below what was just sent so the next compaction aims lower.
+            const sent = Math.max(estimateTokens(apiMessages), this.session.contextTokens || 0);
+            this.overflowCap = Math.max(4096, Math.floor(Math.min(this.contextWindow(), sent) * 0.75));
+          }
+          this.addNotice(`Request failed (${why})${learned ? ` — model limit is ${learned.contextWindow.toLocaleString()} tokens` : ''}. Compacting the conversation and retrying${overflowTries > 1 ? ' (second try)' : ''}.`, 'info');
+          await this.compact({ signal, midRun: true });
+          const after = estimateTokens(messages);
+          compactFloor = after + 4000;
+          // Retry only if something changed: the request got meaningfully smaller, or the limit is now known
+          // to be lower (so the next pre-send check aims under it). Otherwise it would just fail the same way.
+          if (after > before * 0.9 && this.contextWindow() >= windowBefore) throw new Error(`The conversation doesn't fit the model's context window, and compacting couldn't make it smaller (${why}). Start a new session or pick a model with a larger context window.`);
           continue;
         }
         if (signal.aborted && this.partial?.id === assistantId && (this.partial.text || this.partial.reasoning)) {
@@ -658,6 +755,25 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
         this.session.usage.cached += u.prompt_tokens_details?.cached_tokens || 0;
       }
       this.session.usage.requests++;
+      // A request larger than a limit learned from an old error went through: that limit is out of date
+      // (the model was reloaded with more room, or the error was misread). Forget it and ask again.
+      const tooSmall = this.ctxWindow && this.ctxSource !== 'override' && (u?.prompt_tokens || 0) > this.ctxWindow * 1.02;
+      if (tooSmall && this.ctxSource === 'learned') this.onLearnedContext?.(provider.id, this.model(), null);
+      // Ask the server again when the size on record is proven too small, or (once per turn) when it is a
+      // "loaded with" size: before this reply the model may not have been loaded yet, so the server could
+      // only estimate it.
+      const loadedSize = !sub && !this.recheckedWindow && models.isDynamic(provider, this.model());
+      if (tooSmall || loadedSize) {
+        this.recheckedWindow = true;
+        if (tooSmall) models.clearCache(provider.id);
+        await this.resolveContextWindow({ fresh: true });
+        // Still too small after asking: the server's own number is wrong. What just fit is the least it can be.
+        if (tooSmall && this.ctxWindow && u.prompt_tokens > this.ctxWindow * 1.02 && this.ctxSource !== 'override') {
+          this.provenFit = { key: `${provider.id}|${this.model()}`, tokens: u.prompt_tokens };
+          this.session.contextWindow = this.contextWindow();
+          this.emit('context', { contextWindow: this.contextWindow(), source: this.ctxSource });
+        }
+      }
       if (!sub) {
         this.session.contextTokens = u?.prompt_tokens ? u.prompt_tokens + (u.completion_tokens || 0) : estimateTokens(apiMessages) + Math.ceil((result.content.length + result.reasoning.length) / 3.6);
       }
@@ -685,6 +801,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
           continue;
         }
         if (!sub && this.queue.length) continue;
+        if (sub && inbox?.length) continue;
         // Models often finish the work but forget the final todo_write. Remind once per run.
         const open = !sub && (this.session.todos || []).filter((t) => t.status === 'pending' || t.status === 'in_progress');
         if (open && open.length && !todoNudged && this.todosTouched && this.session.mode !== 'plan') {
@@ -700,6 +817,21 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
       }
 
       const stop = await this.executeToolCalls(result.toolCalls, tools, messages, { signal, ev, sub });
+      // A tool that writes the reply itself (deep_research): show its text as the answer and end the
+      // turn, so the model doesn't have to repeat a long report. Alongside other calls, hand it to the model.
+      const finals = messages.slice(-result.toolCalls.length).filter((m) => m.role === 'tool' && m._final);
+      for (const m of finals) {
+        const text = m._final;
+        delete m._final;
+        if (sub || result.toolCalls.length > 1) { m.content = text; continue; }
+        const id = uid();
+        const reply = { role: 'assistant', content: text, _id: id, _ts: Date.now(), _model: this.model() };
+        ev('assistant:start', { id });
+        messages.push(reply);
+        ev('assistant:end', { id, message: reply });
+        this.persist();
+        return text;
+      }
       if (!sub && !stop) this.nudgeStaleTodos(messages, result.toolCalls);
       if (!sub) this.persist();
       if (stop) return finalText;
@@ -713,14 +845,17 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
     this.partial[kind] += text;
     if (!this.deltaBuf || this.deltaBuf.id !== id) { this.flushDeltas(); this.deltaBuf = { id, text: '', reasoning: '', ev }; }
     this.deltaBuf[kind] += text;
-    if (kind === 'text') this.status('Responding…');
+    if (kind === 'text') this.status('Writing the reply…');
     else this.status('Reasoning…');
     if (!this.deltaTimer) this.deltaTimer = setTimeout(() => this.flushDeltas(), 24);
   }
 
   bufferToolCalls(ev, id, i, tc, sub) {
     if (sub) return;
-    this.status(`Preparing ${tc.function.name || 'tool call'}…`);
+    // Name the file or command only once its value has fully arrived, so the line doesn't spell it out letter by letter.
+    const raw = tc.function.arguments || '';
+    const seen = Object.fromEntries(Object.entries(partialFields(raw)).filter(([, v]) => typeof v !== 'string' || raw.includes(JSON.stringify(v))));
+    this.status(`${describeActivity(tc.function.name, seen)}…`);
     if (!this.deltaBuf || this.deltaBuf.id !== id) { this.flushDeltas(); this.deltaBuf = { id, text: '', reasoning: '', ev }; }
     (this.deltaBuf.tools ||= {})[i] = { id: tc.id, name: tc.function.name, argsLength: tc.function.arguments.length, fields: partialFields(tc.function.arguments) };
     if (!this.deltaTimer) this.deltaTimer = setTimeout(() => this.flushDeltas(), 24);
@@ -829,7 +964,9 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
     if (invalid) return finish(this.failureNote(name, `Error: invalid arguments for ${name}: ${invalid} Nothing was executed; call it again with corrected arguments.`), { _status: 'error', _meta: { invalid: true } });
 
     // Permission check
-    const decision = permissions.decide({ mode: this.session.mode, tool, args, cwd: this.session.cwd, sessionRules: this.session.rules });
+    let site;
+    if (tool.kind === 'browse' && tool.site) { try { site = tool.site(args) || undefined; } catch {} }
+    const decision = permissions.decide({ mode: this.session.mode, tool, args, cwd: this.session.cwd, sessionRules: this.session.rules, site });
     if (decision === 'deny') {
       return finish(`Permission denied: ${name} is not allowed in ${this.session.mode} mode. ${this.session.mode === 'plan' ? 'Present your plan to the user instead.' : ''}`, { _status: 'denied' });
     }
@@ -838,12 +975,15 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
       if (!sub) this.status('Waiting for your approval…');
       let preview = null;
       if (tool.preview) { try { preview = await tool.preview(args, this.ctx(signal)); } catch (e) { preview = { error: e.message }; } }
-      const ans = await this.requestPermission({ toolCallId: tc.id, tool: name, kind: tool.kind, args, summary: tool.summarize ? tool.summarize(args) : '', preview, suggestion: permissions.suggestRule(name, args), signal });
+      const ans = await this.requestPermission({ toolCallId: tc.id, tool: name, kind: tool.kind, args, summary: tool.summarize ? tool.summarize(args) : '', preview, suggestion: permissions.suggestRule(name, args, site), site, signal });
       if (signal.aborted) return null;
       // A send is approved one at a time: never turn it into a standing rule or a mode change.
       if ((tool.kind === 'send' || tool.kind === 'schedule') && (ans.decision === 'always' || ans.decision === 'allowMode')) ans.decision = 'allow';
       if (ans.decision === 'always') {
-        this.session.rules.push(ans.rule || permissions.suggestRule(name, args));
+        this.session.rules.push(ans.rule || permissions.suggestRule(name, args, site));
+        this.emit('rules', { rules: this.session.rules });
+      } else if (ans.decision === 'allowMode' && tool.kind === 'browse') {
+        this.session.rules.push(permissions.suggestRule(name, args, site));
         this.emit('rules', { rules: this.session.rules });
       } else if (ans.decision === 'allowMode') {
         this.session.mode = 'acceptEdits';
@@ -856,7 +996,11 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
       }
     }
 
-    if (!sub) this.status(`Running ${name}…`);
+    // The folder can go away mid-run: say so plainly instead of each tool failing with ENOENT.
+    if (!folderExists(this.session.cwd)) {
+      return finish(`Error: ${missingFolderMessage(this.session.cwd)} Nothing was executed. Stop and tell the user.`, { _status: 'error' });
+    }
+    if (!sub) this.status(`${describeActivity(name, args)}…`);
     ev('tool:status', { toolCallId: tc.id, status: 'running', startedAt: Date.now() });
     const ctx = this.ctx(signal, (chunk) => ev('tool:progress', { toolCallId: tc.id, chunk }), tc.id, ev);
     const started = Date.now();
@@ -881,6 +1025,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
       extra._status = r.status || (r.isError ? 'error' : 'done');
       if (r.meta) extra._meta = r.meta;
       if (r.image) extra._image = r.image;
+      if (r.final && !r.isError) extra._final = r.final;
       let content = r.content;
       if (r.isError) content = this.failureNote(name, content);
       else this.failures?.delete(name);
@@ -1054,6 +1199,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
         ctx.signal?.addEventListener('abort', onMainAbort, { once: true });
         const msgs = [{ role: 'user', content: args.prompt, _id: uid() }];
         const job = agent.jobs.start({ kind: 'agent', label: args.description, detail: args.prompt, toolCallId: ctx.toolCallId, foreground: true, cancel: () => ac.abort(new Error('Stopped by the user')), ...agent.jobModel(), messages: msgs });
+        agent.trackSubagent(job);
         let steps = 0;
         const onEvent = (type, p) => {
           if (type === 'tool:status' && p.status === 'running') {
@@ -1069,13 +1215,13 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
           if (type === 'tool:status' && p.status === 'awaiting-approval') agent.emit('tool:status', { toolCallId: ctx.toolCallId, status: 'awaiting-approval' });
         };
         try {
-          const text = await agent.loop(msgs, { signal: ac.signal, depth: 1, onEvent });
+          const text = await agent.loop(msgs, { signal: ac.signal, depth: 1, onEvent, inbox: job.inbox });
           agent.jobs.finish(job.id, { status: 'done', result: text });
           return { content: text || '(sub-agent returned no text)', meta: { steps } };
         } catch (e) {
           if (ctx.signal?.aborted) { agent.jobs.cancel(job.id); throw e; } // the whole run was interrupted
-          if (agent.jobs.get(job.id)?.status === 'cancelled') {
-            const done = agent.jobs.get(job.id).progress;
+          if (job.status === 'cancelled') { // stopped, or deleted (then it is no longer in the list)
+            const done = job.progress;
             return { content: `The user stopped this sub-agent before it finished (after ${steps} steps). It produced no report.${done.length ? ` Steps it had taken:\n${done.join('\n')}` : ''}\nDon't restart it unless the user asks; continue without it or ask the user.`, status: 'cancelled', meta: { steps, stopped: true } };
           }
           agent.jobs.finish(job.id, { status: 'failed', result: String(e.message || e) });
@@ -1085,6 +1231,166 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
         }
       },
     };
+  }
+
+  // ---------------------------------------------------------------- sub-agents on the session
+
+  /** Records a sub-agent on the session, so the sidebar lists it under this session (see subagents.js). */
+  trackSubagent(job, { background = false } = {}) {
+    const rec = subagents.record(this.session, job, { background });
+    this.liveSubs.set(rec.id, job);
+    this.persist();
+    this.emit('jobs', { jobs: this.jobs.list(), subagents: this.subagentList() });
+    return rec;
+  }
+
+  /** Copies live jobs' status onto their records; saves when something changed. */
+  syncSubagents() {
+    let changed = false;
+    for (const [id, job] of this.liveSubs) {
+      const rec = (this.session.subagents || []).find((r) => r.id === id);
+      if (!rec) { this.liveSubs.delete(id); continue; }
+      if (subagents.sync(rec, job)) changed = true;
+      if (job.status !== 'running') {
+        // Messages the user sent it that it never got to stay in its transcript.
+        if (job.inbox?.length) { job.messages?.push(...job.inbox.splice(0)); changed = true; }
+        this.liveSubs.delete(id);
+      }
+      else changed = true; // its transcript grows as it works
+    }
+    if (changed && !this.disposed) this.persist();
+  }
+
+  subagentList() { return subagents.summaries(this.session.subagents, this.liveSubs); }
+
+  /** This process's job for a sub-agent record, if it has one (ids restart after a relaunch, so match the transcript). */
+  subagentJob(rec) {
+    const job = rec?.jobId && this.jobs.get(rec.jobId);
+    return job && job.messages === rec.messages ? job : null;
+  }
+
+  /** Stops a sub-agent if it is working. Returns false if it wasn't. */
+  stopSubagent(subId) {
+    const rec = (this.session.subagents || []).find((r) => r.id === subId);
+    const job = this.subagentJob(rec);
+    return job?.status === 'running' ? this.jobs.cancel(job.id) : false;
+  }
+
+  /** Deletes sub-agents (stopping any that are working) with their transcripts and background-task entries. */
+  removeSubagents(ids) {
+    const want = new Set(ids);
+    const gone = (this.session.subagents || []).filter((r) => want.has(r.id));
+    if (!gone.length) return 0;
+    for (const rec of gone) {
+      const job = this.subagentJob(rec);
+      if (job?.status === 'running') this.jobs.cancel(job.id);
+      this.liveSubs.delete(rec.id);
+      if (job) this.jobs.remove(job.id);
+    }
+    this.session.subagents = this.session.subagents.filter((r) => !want.has(r.id));
+    this.persist();
+    this.emit('jobs', { jobs: this.jobs.list(), subagents: this.subagentList() });
+    return gone.length;
+  }
+
+  removeSubagent(subId) { return this.removeSubagents([subId]) > 0; }
+
+  /** Deletes the sub-agents that have stopped working. Returns how many. */
+  clearFinishedSubagents() {
+    const live = this.subagentList().filter((r) => r.status !== 'running').map((r) => r.id);
+    return this.removeSubagents(live);
+  }
+
+  renameSubagent(subId, label) {
+    const name = String(label ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!name) throw new Error('A sub-agent needs a name.');
+    const rec = (this.session.subagents || []).find((r) => r.id === subId);
+    if (!rec) throw new Error('That sub-agent is no longer on this session.');
+    rec.label = name;
+    const job = this.subagentJob(rec);
+    if (job) { job.label = name; this.jobs.changed(true); }
+    this.persist();
+    this.emit('jobs', { jobs: this.jobs.list(), subagents: this.subagentList() });
+    return true;
+  }
+
+  /**
+   * The user typed a message to one of this session's sub-agents (from its view in the sidebar).
+   * A running sub-agent gets it at its next step. A finished (or stopped, or cut off by a restart)
+   * one picks its own conversation back up with the message, as a background job; when it replies,
+   * the parent session gets a notice, and the reply is handed to the main agent on its next step
+   * (see subagentReplied). Returns { queued } or { resumed }.
+   */
+  messageSubagent(subId, text) {
+    const content = String(text ?? '').trim();
+    if (!content) throw new Error('Type a message first.');
+    const rec = (this.session.subagents || []).find((r) => r.id === subId);
+    if (!rec) throw new Error('That sub-agent is no longer on this session.');
+    const msg = { role: 'user', content, _id: uid(), _ts: Date.now(), _fromUser: true };
+    const live = this.liveSubs.get(subId);
+    if (live && live.status === 'running') {
+      (live.inbox ||= []).push(msg);
+      this.jobs.changed(true);
+      return { queued: live.inbox.length };
+    }
+    const msgs = (rec.messages ||= []);
+    msgs.push(msg);
+    const ac = new AbortController();
+    // It carries on as the same job (same id, task card and step count), so the background tasks
+    // list keeps one entry per sub-agent. After a restart the old job is gone and it gets a new one.
+    const prev = this.jobs.get(rec.jobId);
+    const same = prev && prev.status !== 'running' && prev.messages === msgs;
+    // direct: its reply goes to the user's view and back to the parent as a notice.
+    const job = this.jobs.start({
+      kind: 'agent', label: rec.label, detail: content, cancel: () => ac.abort(new Error('Stopped by the user')), ...this.jobModel(), messages: msgs, direct: subId,
+      ...(same ? { id: prev.id, toolCallId: prev.toolCallId, foreground: prev.foreground, steps: prev.steps } : {}),
+    });
+    Object.assign(rec, { jobId: job.id, status: 'running', ended: null, result: null, model: job.model || rec.model });
+    this.liveSubs.set(subId, job);
+    this.persist();
+    this.emit('jobs', { jobs: this.jobs.list(), subagents: this.subagentList() });
+    const onEvent = (type, p) => {
+      if (type !== 'tool:status' || p.status !== 'running') return;
+      const tc = msgs.flatMap((m) => m.tool_calls || []).find((t) => t.id === p.toolCallId);
+      if (!tc) return;
+      let summary = '';
+      try { summary = this.allTools({ subagent: true }).find((x) => x.name === tc.function.name)?.summarize?.(parseArgs(tc.function.arguments)) || ''; } catch {}
+      this.jobs.progress(job.id, `${tc.function.name}  ${String(summary).slice(0, 140)}`, { step: true });
+    };
+    job.finished = (async () => {
+      try {
+        if (!folderExists(this.session.cwd)) throw new Error(missingFolderMessage(this.session.cwd));
+        const out = await this.loop(msgs, { signal: ac.signal, depth: 1, onEvent, inbox: job.inbox });
+        this.jobs.finish(job.id, { status: 'done', result: out || '(the sub-agent returned no text)' });
+      } catch (e) {
+        if (!ac.signal.aborted) this.jobs.finish(job.id, { status: 'failed', result: `Error: ${e.message || e}` });
+      }
+    })();
+    return { resumed: job.id };
+  }
+
+  /**
+   * A sub-agent the user messaged directly has replied. The parent session shows a notice; the
+   * main agent learns of the exchange on its next step (now, if it is mid-run), without being
+   * started just for this: the user was talking to the sub-agent, not to it.
+   */
+  subagentReplied(job) {
+    job.notified = true;
+    const rec = (this.session.subagents || []).find((r) => r.id === job.direct);
+    const label = rec?.label || job.label;
+    const asked = textOfContent([...(job.messages || [])].reverse().find((m) => m._fromUser)?.content || job.detail);
+    const reply = String(job.result || '');
+    const first = reply.replace(/[*_`]{1,3}|^#+\s*/gm, '').replace(/\s+/g, ' ').trim(); // a one-line preview, without markdown marks
+    this.addNotice(job.status === 'done'
+      ? `Sub-agent “${label}” replied to your message: ${first.length > 200 ? `${first.slice(0, 200)}…` : first || '(no text)'}`
+      : `Sub-agent “${label}” ${job.status === 'failed' ? 'failed' : 'stopped'} while answering your message.${job.status === 'failed' ? ` ${first.slice(0, 200)}` : ''}`, job.status === 'failed' ? 'error' : 'info');
+    const note = {
+      role: 'user', _hidden: true, _id: uid(), _ts: Date.now(),
+      content: `[Automatic notification, not a message to you] The user messaged your sub-agent “${label}” directly from its transcript view.\n\nThey wrote:\n${asked.slice(0, 4000)}\n\nThe sub-agent ${job.status === 'done' ? 'replied' : `ended (${job.status})`}:\n${reply.length > 20000 ? `${reply.slice(0, 20000)}\n…[truncated]` : reply || '(no text)'}\n\nTake this into account from now on. Don't act on it unless the user asks you to.`,
+    };
+    if (this.running) (this.subReplies ||= []).push(note); // delivered at the next step (see deliverJobNotices)
+    else this.session.messages.push(note);
+    this.persist();
   }
 
   // ---------------------------------------------------------------- background jobs
@@ -1136,6 +1442,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
     const ac = new AbortController();
     const msgs = [{ role: 'user', content: args.prompt, _id: uid() }];
     const job = this.jobs.start({ kind: 'agent', label: args.description, detail: args.prompt, toolCallId: ctx.toolCallId, cancel: () => ac.abort(new Error('Cancelled')), ...this.jobModel(), messages: msgs });
+    this.trackSubagent(job, { background: true });
     const onEvent = (type, p) => {
       if (type !== 'tool:status' || p.status !== 'running') return;
       const tc = msgs.flatMap((m) => m.tool_calls || []).find((t) => t.id === p.toolCallId);
@@ -1146,7 +1453,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
     };
     (async () => {
       try {
-        const text = await this.loop(msgs, { signal: ac.signal, depth: 1, onEvent });
+        const text = await this.loop(msgs, { signal: ac.signal, depth: 1, onEvent, inbox: job.inbox });
         this.jobs.finish(job.id, { status: 'done', result: text || '(the sub-agent returned no text)' });
       } catch (e) {
         if (!ac.signal.aborted) this.jobs.finish(job.id, { status: 'failed', result: `Error: ${e.message || e}` });
@@ -1160,6 +1467,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
 
   /** A background job finished on its own: tell the model now (if working) or resume it (if idle). */
   onJobFinished(job) {
+    if (job.direct) return this.subagentReplied(job);
     if (job.notified) return;
     this.jobNotices.push(job);
     if (this.running) return; // delivered at the next step of the current run
@@ -1171,6 +1479,7 @@ Base everything on the transcript. Don't suggest things already done. Don't inve
 
   /** Adds pending job notifications to the conversation as hidden messages. */
   deliverJobNotices(messages) {
+    if (this.subReplies?.length) messages.push(...this.subReplies.splice(0));
     const pending = this.jobNotices.splice(0).filter((j) => !j.notified);
     if (!pending.length) return;
     for (const j of pending) j.notified = true;

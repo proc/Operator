@@ -5,6 +5,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
+const { summaries } = require('./subagents');
 
 const DEFAULT_CONFIG = {
   providers: [
@@ -21,12 +22,23 @@ const DEFAULT_CONFIG = {
   customInstructions: '',
   defaultMode: 'default',
   enableSubagents: true,
+  enableBrowser: true,
+  enableResearch: true, // web_search and deep_research tools
+  searchProvider: 'duckduckgo', // duckduckgo | searxng | brave | google
+  searchUrl: '', // SearXNG address
+  searchApiKey: '', // Brave Search key (stored encrypted, never sent to the renderer)
+  googleSearchKey: '', // Gemini API key for Google Search (stored encrypted, never sent to the renderer)
+  googleSearchModel: '', // Gemini model that runs the Google searches; empty = the default
+  researchSources: 6, // pages a deep research run reads
   generateTitles: true,
   mcpServers: {},
   theme: 'system',
   themeLight: 'operator-light',
   themeDark: 'operator-dark',
   fontSize: 14,
+  uiFont: 'system', // a built-in id (see renderer/typography.js) or an installed font's name
+  responseFont: '', // the agent's replies; '' = same as the interface
+  transcriptWidth: 736, // px
   recentWorkspaces: [],
   projects: null, // see projects.js
   lastWorkspace: '',
@@ -44,6 +56,8 @@ class ConfigStore {
         delete p.contextWindow; // legacy manual setting; now auto-detected
         if (p.apiKeyEnc) { p.apiKey = this.decrypt(p.apiKeyEnc); delete p.apiKeyEnc; }
       }
+      if (this.data.searchApiKeyEnc) { this.data.searchApiKey = this.decrypt(this.data.searchApiKeyEnc); delete this.data.searchApiKeyEnc; }
+      if (this.data.googleSearchKeyEnc) { this.data.googleSearchKey = this.decrypt(this.data.googleSearchKeyEnc); delete this.data.googleSearchKeyEnc; }
     } catch {}
   }
   encrypt(s) {
@@ -60,7 +74,7 @@ class ConfigStore {
   get() { return this.data; }
   /** Renderer-safe view: API keys masked. */
   public() {
-    return { ...this.data, providers: this.data.providers.map((p) => ({ ...p, apiKey: undefined, hasKey: !!p.apiKey })) };
+    return { ...this.data, searchApiKey: undefined, hasSearchKey: !!this.data.searchApiKey, googleSearchKey: undefined, hasGoogleSearchKey: !!this.data.googleSearchKey, providers: this.data.providers.map((p) => ({ ...p, apiKey: undefined, hasKey: !!p.apiKey })) };
   }
   update(patch) {
     if (patch.providers) {
@@ -73,12 +87,18 @@ class ConfigStore {
         return next;
       });
     }
+    // The renderer never has the search keys: undefined keeps the saved one, '' clears it.
+    if (patch.searchApiKey == null) delete patch.searchApiKey;
+    if (patch.googleSearchKey == null) delete patch.googleSearchKey;
+    delete patch.hasSearchKey;
+    delete patch.hasGoogleSearchKey;
     this.data = { ...this.data, ...patch };
     this.save();
     return this.public();
   }
   save() {
-    const out = { ...this.data, providers: this.data.providers.map(({ apiKey, ...p }) => ({ ...p, apiKeyEnc: this.encrypt(apiKey) })) };
+    const { searchApiKey, googleSearchKey, ...rest } = this.data;
+    const out = { ...rest, searchApiKeyEnc: this.encrypt(searchApiKey), googleSearchKeyEnc: this.encrypt(googleSearchKey), providers: this.data.providers.map(({ apiKey, ...p }) => ({ ...p, apiKeyEnc: this.encrypt(apiKey) })) };
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(out, null, 2), { mode: 0o600 });
@@ -94,10 +114,11 @@ class SessionStore {
     this.cache = new Map();
   }
   file(id) { return path.join(this.dir, `${id.replace(/[^a-zA-Z0-9_-]/g, '')}.json`); }
-  create({ cwd, providerId, model, mode }) {
+  create({ cwd, providerId, model, mode, kind }) {
     const s = {
       id: `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`,
-      title: 'New session',
+      title: kind === 'chat' ? 'New chat' : 'New session',
+      ...(kind === 'chat' ? { kind } : {}),
       cwd,
       providerId,
       model,
@@ -122,10 +143,10 @@ class SessionStore {
         const id = f.slice(0, -5);
         const s = this.cache.get(id) || JSON.parse(await fsp.readFile(path.join(this.dir, f), 'utf8'));
         if (!s.messages?.length && !this.cache.has(id)) return;
-        out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, messageCount: s.messages.length, scheduledTaskId: s.scheduledTaskId });
+        out.push({ id: s.id, title: s.title, kind: s.kind, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, messageCount: s.messages.length, scheduledTaskId: s.scheduledTaskId, subagents: summaries(s.subagents) });
       } catch {}
     }));
-    for (const s of this.cache.values()) if (!out.find((x) => x.id === s.id) && s.messages.length) out.push({ id: s.id, title: s.title, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, scheduledTaskId: s.scheduledTaskId });
+    for (const s of this.cache.values()) if (!out.find((x) => x.id === s.id) && s.messages.length) out.push({ id: s.id, title: s.title, kind: s.kind, cwd: s.cwd, projectId: s.projectId, updatedAt: s.updatedAt, createdAt: s.createdAt, pinned: !!s.pinned, scheduledTaskId: s.scheduledTaskId, subagents: summaries(s.subagents) });
     return out.sort((a, b) => (b.pinned - a.pinned) || b.updatedAt - a.updatedAt);
   }
   async load(id) {

@@ -60,7 +60,7 @@
         }
       ],
       "category": "public.app-category.developer-tools",
-      "icon": "assets/icon.png",
+      "icon": "assets/icon.icns",
       "identity": null,
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
@@ -82,7 +82,7 @@
     "dmg": {
       "title": "Operator ${version}",
       "artifactName": "Operator-${version}-${arch}.${ext}",
-      "icon": "assets/icon.png",
+      "icon": "assets/icon.icns",
       "window": {
         "width": 540,
         "height": 380
@@ -106,7 +106,7 @@
         "nsis",
         "zip"
       ],
-      "icon": "assets/icon-dock.png",
+      "icon": "assets/icon.ico",
       "artifactName": "Operator-${version}-win-${arch}.${ext}",
       "extraResources": [
         {

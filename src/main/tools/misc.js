@@ -1,5 +1,6 @@
 'use strict';
 const { truncateMiddle } = require('./shell');
+const documents = require('../documents');
 
 function htmlToText(html) {
   return html
@@ -19,7 +20,7 @@ function htmlToText(html) {
 const webFetch = {
   name: 'web_fetch',
   kind: 'network',
-  description: 'Fetch a URL (http/https) and return its content as readable text (HTML is converted to markdown-ish text). Max ~50k chars.',
+  description: 'Fetch a URL (http/https) and return its content as readable text (HTML is converted to markdown-ish text; PDF and Office documents to their text). Max ~50k chars.',
   parameters: {
     type: 'object',
     properties: {
@@ -38,8 +39,14 @@ const webFetch = {
     try {
       const res = await fetch(url, { signal: ac.signal, redirect: 'follow', headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Operator/0.1)', Accept: 'text/html,application/json,text/plain,*/*' } });
       const type = res.headers.get('content-type') || '';
-      let text = await res.text();
-      if (type.includes('html')) text = htmlToText(text);
+      let text;
+      const doc = res.ok && documents.kindOf(res.url, type);
+      if (doc) {
+        try { text = documents.extractText(Buffer.from(await res.arrayBuffer()), doc).text; } catch (e) { return { content: `URL: ${res.url}\nStatus: ${res.status}\nContent-Type: ${type}\n\nCould not read this document: ${e.message}.`, isError: true }; }
+      } else {
+        text = await res.text();
+        if (type.includes('html')) text = htmlToText(text);
+      }
       const max = Math.min(args.max_chars || 50000, 200000);
       return { content: `URL: ${res.url}\nStatus: ${res.status}\nContent-Type: ${type}\n\n${truncateMiddle(text, max)}`, isError: !res.ok };
     } finally { clearTimeout(t); }

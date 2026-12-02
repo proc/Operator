@@ -1,5 +1,6 @@
 // Settings modal: providers, model behavior, instructions, MCP, appearance.
 import { h, icon, fmtBytes, fill, add } from './util.js';
+import { FONTS, WIDTH, transcriptWidth, applyTypography } from './typography.js';
 import { THEMES, themeVars, onAccent, findTheme, DEFAULT_LIGHT, DEFAULT_DARK } from './themes.js';
 let themeQuery = '';
 
@@ -233,6 +234,26 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
         field('Fallback context window', bindNum('contextWindow', h('input.input', { type: 'number', min: 1000 })), 'Used only when a model\'s window can\'t be detected.')),
       inline('Auto-compact', 'Summarize the conversation automatically when the context fills up', toggle('autoCompact')),
       inline('Sub-agents', 'Allow the agent to launch sub-agents with the task tool', toggle('enableSubagents')),
+      inline('Built-in browser', 'Let the agent open, read and use web pages in the browser pane (⌘⇧B). It asks before using each new site.', toggle('enableBrowser')),
+      inline('Web search and deep research', 'Let the agent search the web and write cited research reports (/research). It asks before going online.', toggle('enableResearch')),
+      inline('Search provider', 'DuckDuckGo needs no setup but limits automated use; SearXNG is a search server you run; Brave needs an API key; Google needs a Gemini API key (from aistudio.google.com/apikey, or the key of a Gemini provider you already added) and runs each search through a Gemini model.', (() => {
+        const sel = h('select.select', [['duckduckgo', 'DuckDuckGo'], ['searxng', 'SearXNG'], ['brave', 'Brave Search'], ['google', 'Google (Gemini API)']].map(([v, l]) => h('option', { value: v }, l)));
+        sel.value = draft.searchProvider || 'duckduckgo';
+        const url = h('input.input.mono', { placeholder: 'http://localhost:8080', value: draft.searchUrl || '', spellcheck: false, style: { marginTop: '6px' } });
+        const key = h('input.input.mono', { type: 'password', placeholder: draft.hasSearchKey ? 'API key saved (type to replace)' : 'Brave Search API key', spellcheck: false, style: { marginTop: '6px' } });
+        const hasGemini = (draft.providers || []).some((p) => p.hasKey && /generativelanguage\.googleapis\.com/i.test(p.baseURL || ''));
+        const gkey = h('input.input.mono', { type: 'password', placeholder: draft.hasGoogleSearchKey ? 'API key saved (type to replace)' : hasGemini ? 'Key (optional)' : 'Gemini API key', spellcheck: false, style: { marginTop: '6px' } });
+        const gmodel = h('input.input.mono', { placeholder: 'Model (optional)', title: 'Gemini model that runs the searches. Default: gemini-4-hydrogen', value: draft.googleSearchModel || '', spellcheck: false, style: { marginTop: '6px' } });
+        gkey.addEventListener('input', () => { if (gkey.value.trim()) draft.googleSearchKey = gkey.value.trim(); else delete draft.googleSearchKey; });
+        gmodel.addEventListener('input', () => (draft.googleSearchModel = gmodel.value.trim()));
+        const show = () => { url.style.display = sel.value === 'searxng' ? '' : 'none'; key.style.display = sel.value === 'brave' ? '' : 'none'; gkey.style.display = gmodel.style.display = sel.value === 'google' ? '' : 'none'; };
+        sel.addEventListener('change', () => { draft.searchProvider = sel.value; show(); });
+        url.addEventListener('input', () => (draft.searchUrl = url.value.trim()));
+        key.addEventListener('input', () => { if (key.value.trim()) draft.searchApiKey = key.value.trim(); else delete draft.searchApiKey; });
+        show();
+        return h('div', sel, url, key, gkey, gmodel);
+      })()),
+      inline('Research sources', 'How many pages a deep research run reads (2 to 12). More is slower and more thorough.', bindNum('researchSources', h('input.input', { type: 'number', min: 2, max: 12, step: 1, placeholder: '6', style: { width: '80px' } }))),
       inline('Follow up on background work', 'When a background task or command finishes while Operator is idle, let it pick up the result right away', toggle('backgroundResume')),
       inline('Generate session titles', 'Uses one short model call after the first reply', toggle('generateTitles')),
       inline('Summary and next steps', 'After a task that used tools, show what changed and suggested follow-ups (one short model call)', toggle('recap')),
@@ -522,6 +543,24 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     const fs = h('input', { type: 'range', min: 12, max: 18, step: 1, value: draft.fontSize || 14 });
     const fsLabel = h('span', { style: { fontSize: '12px', color: 'var(--text-3)', width: '36px', textAlign: 'right' } }, `${draft.fontSize || 14}px`);
     fs.addEventListener('input', () => { draft.fontSize = +fs.value; fsLabel.textContent = `${fs.value}px`; document.documentElement.style.setProperty('--fs', fs.value + 'px'); });
+    // A font: one of the built-in choices, or the name of any font installed on this computer.
+    const fontPicker = (key, sameLabel) => {
+      const cur = draft[key] || (sameLabel ? '' : 'system');
+      const custom = !!cur && !FONTS.some((f) => f.id === cur);
+      const sel = h('select.select.select-sm', [...(sameLabel ? [['', sameLabel]] : []), ...FONTS.map((f) => [f.id, f.name]), ['__custom', 'Other…']].map(([v, l]) => h('option', { value: v }, l)));
+      sel.value = custom ? '__custom' : cur;
+      const name = h('input.input' + (custom ? '' : '.hidden'), { type: 'text', placeholder: 'Font name, e.g. Georgia', value: custom ? cur : '', spellcheck: false, style: { width: '170px' }, 'aria-label': 'Font name' });
+      const set = (v) => { draft[key] = v; applyTypography(draft); };
+      sel.addEventListener('change', () => {
+        name.classList.toggle('hidden', sel.value !== '__custom');
+        if (sel.value === '__custom') { name.focus(); set(name.value.trim() || (sameLabel ? '' : 'system')); } else set(sel.value);
+      });
+      name.addEventListener('input', () => set(name.value.trim() || (sameLabel ? '' : 'system')));
+      return h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, name, sel);
+    };
+    const tw = h('input', { type: 'range', min: WIDTH.min, max: WIDTH.max, step: WIDTH.step, value: transcriptWidth(draft.transcriptWidth) });
+    const twLabel = h('span', { style: { fontSize: '12px', color: 'var(--text-3)', width: '48px', textAlign: 'right' } }, `${transcriptWidth(draft.transcriptWidth)}px`);
+    tw.addEventListener('input', () => { draft.transcriptWidth = +tw.value; twLabel.textContent = `${tw.value}px`; applyTypography(draft); });
     const toggleKey = (key, def) => { const t = h('input.toggle', { type: 'checkbox' }); t.checked = draft[key] ?? def; t.addEventListener('change', () => (draft[key] = t.checked)); return t; };
     const tv = draft.transcriptView || 'normal';
     const viewSeg = h('div.segmented', [['verbose', 'Verbose'], ['normal', 'Normal'], ['summary', 'Summary']].map(([id, label]) =>
@@ -529,9 +568,11 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     add(content, 
       inline('Default transcript view', 'How much detail new sessions show: Verbose expands every tool call and its output; Summary shows only final replies. Change any session from the eye button in its header.', viewSeg),
       inline('Mode', 'System follows your OS light/dark setting', themeSeg),
-      inline('Playful status words', 'Each time the model starts thinking, show a word like “Pondering…”, “Mulling it over…” or “Synthesizing…” instead of just “Thinking…”', (() => { const t = h('input.toggle', { type: 'checkbox' }); t.checked = draft.statusWords !== false; t.addEventListener('change', () => (draft.statusWords = t.checked)); return t; })()),
       inline('Dynamic conversations', 'Load and unload messages as you scroll in long conversations. This improves performance, but screen readers can’t reach messages while they’re unloaded.', toggleKey('dynamicConversations', false)),
+      inline('Interface font', 'Menus, the sidebar and your messages', fontPicker('uiFont')),
+      inline('Response font', 'The agent’s replies; code stays monospace', fontPicker('responseFont', 'Same as interface')),
       inline('Font size', null, h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, fs, fsLabel)),
+      inline('Transcript width', 'How wide the conversation and message box are', h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center' } }, tw, twLabel)),
     );
     const section = (dark) => {
       const key = dark ? 'themeDark' : 'themeLight';
@@ -940,6 +981,7 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
   };
   function close() {
     applyTheme(config);
+    applyTypography(config);
     document.documentElement.style.setProperty('--fs', (config.fontSize || 14) + 'px');
     backdrop.remove();
     document.removeEventListener('keydown', onKey, true);

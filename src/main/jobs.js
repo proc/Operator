@@ -21,12 +21,13 @@ class Jobs {
 
   /** kind: 'agent' | 'shell'. cancel(): stops the work. Returns the job. */
   /** foreground: a sub-agent the main agent is waiting on (stoppable, but its result is returned directly). */
-  start({ kind, label, detail = '', cancel = () => {}, id, toolCallId = null, foreground = false, model = '', provider = '', messages = null }) {
+  /** direct: a sub-agent the user messaged; it reports when it ends even if it first ran in the foreground. */
+  start({ kind, label, detail = '', cancel = () => {}, id, toolCallId = null, foreground = false, model = '', provider = '', messages = null, direct = null, steps = 0 }) {
     const job = {
       id: id || `${kind === 'agent' ? 'task' : 'sh'}_${++this.seq}`,
       kind, label: String(label || detail || kind).slice(0, 120), detail: String(detail).slice(0, 4000), toolCallId, foreground,
       status: 'running', started: Date.now(), ended: null,
-      progress: [], steps: 0, result: null, notified: false, cancel,
+      progress: [], steps, result: null, notified: false, cancel, inbox: [], direct, // inbox: messages the user sent a running sub-agent
       model, provider, messages, // a sub-agent's model and its live conversation (for the transcript view)
     };
     job.done = new Promise((resolve) => { job.resolveDone = resolve; });
@@ -58,7 +59,7 @@ class Jobs {
     job.ended = Date.now();
     job.resolveDone(job);
     this.changed(true);
-    if (status !== 'cancelled' && !job.foreground) this.onFinish(job);
+    if (status !== 'cancelled' && (!job.foreground || job.direct)) this.onFinish(job);
   }
 
   cancel(id) {
@@ -66,6 +67,15 @@ class Jobs {
     if (!job || job.status !== 'running') return false;
     try { job.cancel(); } catch {}
     this.finish(id, { status: 'cancelled', result: 'Cancelled.' });
+    return true;
+  }
+
+  /** Drops a job that has ended from the list (its sub-agent was deleted). */
+  remove(id) {
+    const job = this.map.get(id);
+    if (!job || job.status === 'running') return false;
+    this.map.delete(id);
+    this.changed(true);
     return true;
   }
 

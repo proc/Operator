@@ -131,3 +131,32 @@ test('subagent, queueing, abort, compaction, retry', async () => {
   assert.match(real[0].content, /SUMMARY OF CONVERSATION/);
   t.mock.server.close();
 });
+
+test('a session whose folder is gone does not run: a clear error, no model request, no tools', async () => {
+  const t = await setup(() => ({ tool_calls: [{ name: 'bash', args: { command: 'pwd' } }] }));
+  fs.rmSync(t.cwd, { recursive: true });
+  t.agent.send('do it');
+  await t.done();
+  assert.strictEqual(t.mock.requests.length, 0);
+  const err = t.events.find((e) => e.type === 'error');
+  assert.match(err.message, /workspace folder no longer exists: .*Choose a different folder/);
+  assert.doesNotMatch(err.message, /ENOENT/);
+  assert.ok(!t.session.messages.some((m) => m.role === 'tool'));
+  t.mock.server.close();
+});
+
+test('the folder going away mid-run fails the next tool with a clear message, not ENOENT', async () => {
+  let t;
+  t = await setup((req) => {
+    const n = req.messages.filter((m) => m.role === 'assistant').length;
+    if (n === 0) { fs.rmSync(t.cwd, { recursive: true }); return { tool_calls: [{ name: 'bash', args: { command: 'pwd' } }] }; }
+    return { content: 'The folder is gone.' };
+  }, { mode: 'bypass' });
+  t.agent.send('do it');
+  await t.done();
+  const tool = t.session.messages.find((m) => m.role === 'tool');
+  assert.strictEqual(tool._status, 'error');
+  assert.match(tool.content, /workspace folder no longer exists/);
+  assert.doesNotMatch(tool.content, /ENOENT/);
+  t.mock.server.close();
+});

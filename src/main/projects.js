@@ -2,11 +2,34 @@
 // Projects group sessions in the sidebar. Each project has one workspace folder that every session
 // in it works in. Sessions without a project (or whose project was removed) belong to the Default
 // project. Projects live in config.json as `projects`, with the Default project always first.
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 
 const DEFAULT_ID = 'default';
+
+/** Whether a workspace folder is still there (deleted, renamed, or on a drive that isn't connected). */
+function folderExists(dir) {
+  if (!dir) return false;
+  try { return fs.statSync(dir).isDirectory(); } catch (e) { return !['ENOENT', 'ENOTDIR'].includes(e.code); }
+}
+
+/** What to tell the user (or a scheduled run's note) when a workspace folder is gone. */
+function missingFolderMessage(cwd, name) {
+  return `The workspace folder${name ? ` for “${name}”` : ''} no longer exists: ${cwd}. Choose a different folder for the project, then try again.`;
+}
+
+/** The closest folder above `dir` that still exists: where a folder picker should start. */
+function nearestExisting(dir) {
+  let d = path.resolve(dir || os.homedir());
+  while (!folderExists(d)) {
+    const up = path.dirname(d);
+    if (up === d) return os.homedir();
+    d = up;
+  }
+  return d;
+}
 
 class Projects {
   /** @param {{get():object, update(patch:object):any}} config */
@@ -30,7 +53,9 @@ class Projects {
     if (changed) this.config.update({ projects: list });
   }
 
-  list() { return this.config.get().projects.map((p) => ({ ...p, isDefault: p.id === DEFAULT_ID })); }
+  /** `missing` marks a project whose folder is no longer on disk. */
+  list() { return this.config.get().projects.map((p) => ({ ...p, isDefault: p.id === DEFAULT_ID, ...(folderExists(p.cwd) ? {} : { missing: true }) })); }
+  isMissing(p) { return !!p && !folderExists(p.cwd); }
   get(id) { return this.config.get().projects.find((p) => p.id === id) || null; }
   default() { return this.get(DEFAULT_ID); }
   /** The project a session belongs to: its own, or Default when it has none or it was removed. */
@@ -61,6 +86,19 @@ class Projects {
     return this.get(id);
   }
 
+  /** Point a project at another folder, which must exist (`~` means the home folder). Its sessions follow it. */
+  relocate(id, dir) {
+    let d = String(dir || '').trim();
+    if (d === '~' || d.startsWith('~/') || d.startsWith('~\\')) d = path.join(this.home, d.slice(1));
+    if (!d || !path.isAbsolute(d)) throw new Error('Enter the full path of a folder.');
+    d = path.resolve(d);
+    let st = null;
+    try { st = fs.statSync(d); } catch {}
+    if (!st) throw new Error(`That folder doesn’t exist: ${d}`);
+    if (!st.isDirectory()) throw new Error(`That isn’t a folder: ${d}`);
+    return this.update(id, { cwd: d });
+  }
+
   /** Removes a project (never its folder). Its sessions fall back to the Default project. */
   remove(id) {
     if (id === DEFAULT_ID) throw new Error("The Default project can't be removed.");
@@ -69,4 +107,4 @@ class Projects {
   }
 }
 
-module.exports = { Projects, DEFAULT_ID };
+module.exports = { Projects, DEFAULT_ID, folderExists, missingFolderMessage, nearestExisting };

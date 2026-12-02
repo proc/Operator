@@ -43,6 +43,12 @@ test('signed-out visitors only get the sign-in page', async () => {
     r = await fetch(base + '/login');
     assert.match(await r.text(), /Sign in to Operator/);
     assert.match(r.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    // the sign-in page's logo and the favicon are served without a session
+    r = await fetch(base + '/logo.svg');
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.headers.get('content-type'), 'image/svg+xml');
+    assert.match(await r.text(), /<svg /);
+    r = await fetch(base + '/favicon.ico');
+    assert.strictEqual(r.status, 200); assert.strictEqual(r.headers.get('content-type'), 'image/png');
     r = await call(base, '', 'app:info');
     assert.strictEqual(r.status, 401);
     r = await fetch(base + '/api/events');

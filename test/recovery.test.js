@@ -119,3 +119,72 @@ test('manual retry after an error works', async () => {
   assert.strictEqual(s.messages.at(-1).content, 'second time lucky');
   mock.server.close();
 });
+
+test('a request that never fits stops after two compactions instead of looping', async () => {
+  const mock = await startMock((req) => (req.tools ? { status: 400, error: 'prompt is too long: 999999 tokens > 200000 maximum' } : { content: 'S' }));
+  const { agent, s, done, events } = makeAgent(mock, { session: { messages: bigHistory(), contextTokens: 9000 }, cfg: { autoCompact: false }, provider: { contextWindowOverride: 200000 } });
+  agent.send('continue');
+  await done();
+  const chat = mock.requests.filter((r) => r.tools).length;
+  assert.ok(chat <= 3, `sent ${chat} chat requests`);
+  assert.ok(events.filter((e) => e.t === 'compacted').length <= 2, 'at most two compactions');
+  assert.match(s.messages.at(-1).content, /still doesn't fit|couldn't make it smaller/);
+  assert.ok(!agent.running);
+  mock.server.close();
+});
+
+test('recovers when the first compaction is not enough but the second is', async () => {
+  let fails = 2;
+  const mock = await startMock((req) => {
+    if (!req.tools) return { content: 'S'.repeat(50) };
+    if (fails-- > 0) return { status: 400, error: 'prompt is too long' }; // no limit given
+    return { content: 'made it' };
+  });
+  try {
+    const { agent, s, done, events } = makeAgent(mock, { session: { messages: bigHistory(), contextTokens: 9000 }, cfg: { autoCompact: false } });
+    agent.send('continue');
+    await done();
+    assert.strictEqual(s.messages.at(-1).content, 'made it');
+    assert.strictEqual(events.filter((e) => e.t === 'compacted').length, 2);
+    assert.strictEqual(mock.requests.filter((r) => r.tools).length, 3);
+    assert.ok(agent.contextWindow() < 128000, 'planned under the limit that failed');
+  } finally { mock.server.close(); }
+});
+
+test('an oversized summary is not re-compacted every turn', async () => {
+  let turn = 0;
+  const mock = await startMock((req) => {
+    if (!req.tools) {
+      // Only the last summarize part's reply is kept: make that one bigger than the threshold on its own.
+      const m = req.messages[1].content.match(/\(part (\d+) of (\d+)\)/);
+      return { content: !m || m[1] === m[2] ? 'huge summary '.repeat(1100) : 'S' };
+    }
+    return ++turn < 4 ? { tool_calls: [{ name: 'list_dir', args: { path: '.' } }] } : { content: 'finished' };
+  });
+  const { agent, s, done, events } = makeAgent(mock, { session: { messages: bigHistory(), contextTokens: 0 }, provider: { contextWindowOverride: 4000 } });
+  agent.send('continue');
+  await done();
+  assert.strictEqual(s.messages.at(-1).content, 'finished');
+  assert.strictEqual(events.filter((e) => e.t === 'compacted').length, 1, 'compacted once');
+  mock.server.close();
+});
+
+test('a sub-agent that overflows cuts its old tool output and retries once', async () => {
+  const mock = await startMock((req) => {
+    const sub = req.messages[0].content.startsWith('You are a sub-agent');
+    if (!sub) {
+      const done = req.messages.some((m) => m.role === 'tool');
+      return done ? { content: 'main done' } : { tool_calls: [{ name: 'task', args: { description: 'look', prompt: 'read files' } }] };
+    }
+    const tools = req.messages.filter((m) => m.role === 'tool');
+    if (tools.length < 4) return { tool_calls: [{ name: 'bash', args: { command: `yes x | head -c 6000` } }] };
+    if (tools.reduce((n, m) => n + m.content.length, 0) > 16000) return { status: 400, error: 'context length exceeded' };
+    return { content: 'sub report' };
+  });
+  const { agent, s, done } = makeAgent(mock);
+  agent.send('go');
+  await done();
+  assert.strictEqual(s.messages.at(-1).content, 'main done');
+  assert.match(s.messages.filter((m) => m.role === 'tool').at(-1).content, /sub report/);
+  mock.server.close();
+});

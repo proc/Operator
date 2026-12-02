@@ -34,6 +34,8 @@ const DESKTOP_ONLY = new Set([
   'shell:openPath', 'shell:reveal', 'shell:openExternal', 'localnet:openSettings', 'media:askMic',
   'anthropic:login', 'connectors:gmail:connect', 'connectors:gcal:connect',
   'files:open', 'files:reveal',
+  'browser:setRect', 'browser:setVisible', 'browser:setOccluded', 'browser:devtools',
+  'browser:importSources', 'browser:importCookies', 'browser:clearData',
   'web:status', 'web:update', 'web:setPassword', 'web:signOutAll', 'web:tailscale', 'web:setTailscale',
 ]);
 
@@ -308,7 +310,9 @@ class WebServer {
     try {
       if (p === '/login') return req.method === 'POST' ? await this.login(req, res) : this.loginPage(res, url.searchParams.get('e'));
       if (p === '/logout' && req.method === 'POST') return this.logout(req, res);
-      if (p === '/favicon.ico') { res.writeHead(204).end(); return; }
+      // The icon and logo are public: the sign-in page shows them before there is a session.
+      if (p === '/favicon.ico') return this.file_('/src/renderer/icon.png', res);
+      if (p === '/logo.svg') return this.file_('/src/renderer/logo.svg', res);
       const sess = this.session(req);
       if (p.startsWith('/api/')) {
         this.headers(res, { 'Cache-Control': 'no-store' });
@@ -432,10 +436,11 @@ class WebServer {
 
   loginPage(res, err) {
     const msg = { wrong: 'That password isn’t right.', locked: 'Too many tries. Wait a minute and try again.', origin: 'Sign in from this page.', bad: 'Something went wrong. Try again.' }[err] || '';
-    this.headers(res, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'" });
+    this.headers(res, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'" });
     res.writeHead(200).end(`<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in · Operator</title>
+<link rel="icon" type="image/png" href="/favicon.ico">
 <style>
   :root { --bg:#f7f7f5; --card:#fff; --text:#1d1d1f; --muted:#6e6e73; --border:#e3e3e0; --accent:#5b5bd6; --err:#c4352b; color-scheme: light dark; }
   @media (prefers-color-scheme: dark) { :root { --bg:#1a1b26; --card:#20212e; --text:#c8cbe0; --muted:#7f85a3; --border:#2c2e40; --accent:#7aa2f7; --err:#f7768e; } }
@@ -449,10 +454,11 @@ class WebServer {
   input:focus { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent); }
   button { margin-top:16px; width:100%; font:inherit; font-weight:600; color:#fff; background:var(--accent); border:0; border-radius:10px; padding:10px; cursor:pointer; }
   .err { color:var(--err); font-size:13px; margin:12px 0 0; }
-  .mark { width:34px; height:34px; border-radius:10px; background:var(--accent); display:grid; place-items:center; color:#fff; font-weight:700; margin-bottom:16px; }
+  .mark { display:block; width:72px; height:72px; margin:0 0 14px -4px; }
+  @media (prefers-color-scheme: dark) { .mark { margin-left:0; padding:6px; border-radius:17px; background:linear-gradient(#fff,#e9e4f5); } }
 </style></head>
 <body><form method="post" action="/login">
-  <div class="mark">O</div>
+  <img class="mark" src="/logo.svg" alt="">
   <h1>Sign in to Operator</h1>
   <p>Enter the web access password set in Operator’s settings.</p>
   <label for="pw">Password</label>

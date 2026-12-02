@@ -79,5 +79,36 @@ export function renderStreaming(src) {
   try { return marked.parse(s); } catch { return `<pre>${escapeHtml(src)}</pre>`; }
 }
 
+/**
+ * A streaming reply split into its top-level blocks (paragraph, list, table, code block, …), each
+ * with its source and a function for its HTML, so a renderer can keep finished blocks and rebuild only the last one.
+ * Only the last block can still change as more text arrives. `live` closes an unterminated code
+ * fence. Returns null if the source can't be parsed (render it whole instead).
+ */
+export function streamBlocks(src, { live = true } = {}) {
+  const fences = (src.match(/^\s*```/gm) || []).length;
+  // Close an open code block. A closing fence that's only half typed ("`" or "``") is left out, or it
+  // would show as an extra line of code that disappears a moment later.
+  // Likewise a heading still being typed ("#" before "##") isn't shown as the wrong size.
+  let s = src;
+  if (live && fences % 2) { s = s.replace(/\n[ \t]*`{1,2}$/, ''); s += s.endsWith('\n') ? '```' : '\n```'; } // no blank line before the fence
+  if (live && !(fences % 2)) s = s.replace(/(^|\n)#{1,6}$/, '$1');
+  let tokens;
+  try { tokens = marked.lexer(s); } catch { return null; }
+  const groups = [];
+  for (const t of tokens) {
+    // Blank lines belong to the block before them, so a block's source only changes while it's last.
+    if (t.type === 'space' && groups.length) { groups.at(-1).raw += t.raw; groups.at(-1).tokens.push(t); continue; }
+    groups.push({ raw: t.raw, tokens: [t] });
+  }
+  // HTML is made on demand: blocks the renderer keeps never need it.
+  return groups.map((g) => ({
+    raw: g.raw,
+    html() {
+      try { return marked.parser(Object.assign(g.tokens, { links: tokens.links })); } catch { return `<pre>${escapeHtml(g.raw)}</pre>`; }
+    },
+  }));
+}
+
 // Cached HTML may contain code rendered before its grammar loaded.
 onLanguageLoaded(() => cache.clear());

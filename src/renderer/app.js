@@ -1,12 +1,17 @@
 import { h, $, icon, icons, fmtTokens, fmtDuration, fmtBytes, timeGroup, basename, debounce, fuzzy, textOf, fill, add } from './util.js';
-import { Transcript, renderTodoList, renderDiff } from './transcript.js';
+import { Transcript, renderDiff } from './transcript.js';
 import { renderMarkdown } from './markdown.js';
 import { openSettings, applyTheme } from './settings.js';
+import { applyTypography } from './typography.js';
 import { openScheduled } from './scheduled.js';
+import { openSearch, noteOpened } from './search.js';
 import { linkifyFiles, showFile } from './filelinks.js';
 import { openModelPicker, makerOf, monogram } from './modelpicker.js';
 import { openMenu, closeMenu, menuIsOpen } from './menu.js';
+import { createBrowserPane } from './browser-pane.js';
 import { openContextPanel, closeContextPanel, contextBar } from './context.js';
+import { SUB_OPEN_KEY, subagentsOpen, visibleSubagents, subagentsKey, subStatusText, parseSubOpen } from './subagents.js';
+import { AREA_KEY, areaOf, parseAreas, withOpened, startArea, sessionToOpen, areaActivity } from './areas.js';
 import { createLiveWhisper } from './live-whisper.js';
 import { loadModel, startRecognizer, formatDictation, modelLoaded, startPcmCapture, encodeWav, peak, applySpokenPunctuation } from './dictation.js';
 
@@ -31,6 +36,7 @@ const EFFORTS = [
 const SLASH = [
   { name: '/init', desc: 'Generate an AGENTS.md for this workspace' },
   { name: '/compact', desc: 'Summarize the conversation to free up context (optional focus)' },
+  { name: '/research', desc: 'Research a question on the web and write a cited report: /research <question>' },
   { name: '/schedule', desc: 'Run a prompt on a schedule (opens the editor; text after it becomes the prompt)' },
   { name: '/clear', desc: 'Clear this conversation' },
   { name: '/new', desc: 'Start a new session' },
@@ -44,6 +50,8 @@ const SLASH = [
   { name: '/settings', desc: 'Open settings' },
   { name: '/help', desc: 'Show keyboard shortcuts and commands' },
 ];
+
+const CODE_ONLY_SLASH = ['/init', '/mode']; // not offered in a chat
 
 const state = {
   config: null,
@@ -60,15 +68,19 @@ const state = {
   popup: null,
   modelsByProvider: {},
   mcp: [],
+  areas: { area: 'code', last: {} }, // Chat or Code, and the session last open in each (see areas.js)
+  subOpen: {}, // sessionId -> true/false: the user showed or hid its sub-agents (see subagents.js)
+  subAll: new Set(), // sessions whose every sub-agent is listed ("Show N more")
+  subView: null, // the sub-agent open in the main pane: { sessionId, subId, detail }
 };
 
 // ------------------------------------------------------------------ elements
 const el = {
-  app: $('#app'), sessionList: $('#session-list'), search: $('#session-search'), input: $('#input'),
+  app: $('#app'), sessionList: $('#session-list'), input: $('#input'),
   send: $('#send-btn'), title: $('#session-title'), workspace: $('#workspace-chip'), provider: $('#provider-select'),
   modelBtn: $('#model-btn'), effortBtn: $('#effort-btn'), modeBtn: $('#mode-btn'), inspector: $('#inspector'),
   status: $('#status-line'), queue: $('#queue-line'), ctx: $('#ctx-meter'), popup: $('#popup'), attachments: $('#attachments'),
-  composer: $('#composer'), scroller: $('#transcript-wrap'), suggestHint: $('#suggest-hint'), viewBtn: $('#view-btn'), connectorChips: $('#connector-chips'), taskDock: $('#task-dock'), bgLine: $('#bg-line'),
+  composer: $('#composer'), scroller: $('#transcript-wrap'), suggestHint: $('#suggest-hint'), viewBtn: $('#view-btn'), connectorChips: $('#connector-chips'),
 };
 const DEFAULT_PLACEHOLDER = el.input.placeholder;
 
@@ -83,7 +95,7 @@ function fillComposer(text) {
 /** The suggested next prompt shows as the composer's placeholder; Tab accepts it. */
 function currentSuggestion() {
   const s = state.current;
-  if (!s || state.running.has(s.id) || state.config.promptSuggestions === false) return '';
+  if (!s || state.subView || state.running.has(s.id) || state.config.promptSuggestions === false) return '';
   if (s.suggestion) return s.suggestion;
   // A new session suggests the most useful starter for its folder.
   if (!s.messages.some((m) => !m._hidden)) return s.starterSuggestion || '';
@@ -104,7 +116,8 @@ function ensureSuggestion(s) {
 }
 function renderSuggestion() {
   const sug = currentSuggestion();
-  el.input.placeholder = sug || DEFAULT_PLACEHOLDER;
+  const sub = state.subView;
+  el.input.placeholder = sub ? `Message ${sub.label || 'the sub-agent'}…` : sug || (state.current?.kind === 'chat' ? 'Ask anything, / for commands' : DEFAULT_PLACEHOLDER);
   const show = !!sug && !el.input.value && !state.attachments.length;
   el.composer.classList.toggle('has-suggestion', show);
   el.suggestHint.classList.toggle('hidden', !show);
@@ -241,16 +254,31 @@ async function init() {
   refreshConnectors();
   refreshWhisper();
   applyTheme(state.config);
+  applyTypography(state.config);
   transcript.setDynamic(state.config.dynamicConversations === true);
   document.documentElement.style.setProperty('--fs', (state.config.fontSize || 14) + 'px');
   if (state.config.sidebarWidth) document.documentElement.style.setProperty('--sidebar-w', state.config.sidebarWidth + 'px');
   if (state.config.inspectorWidth) document.documentElement.style.setProperty('--inspector-w', state.config.inspectorWidth + 'px');
   if (state.config.hideInspector) el.app.classList.add('no-inspector');
+  if (state.config.browserWidth) document.documentElement.style.setProperty('--browser-w', state.config.browserWidth + 'px');
+  browserPane = createBrowserPane({ api, root: $('#browser-pane'), app: el.app, toast, onToggle: (on) => { $('#toggle-browser').classList.toggle('on', on); updateLayout(); } });
   if (state.config.hideSidebar) el.app.classList.add('no-sidebar');
+  updateLayout();
+  window.addEventListener('resize', updateLayout);
+  window.addEventListener('mouseup', () => setTimeout(updateLayout)); // after a panel was dragged wider
+  // A panel shown over the conversation closes when anything outside it is used.
+  document.addEventListener('mousedown', (e) => {
+    const c = el.app.classList;
+    if (!c.contains('peek-sidebar') && !c.contains('peek-inspector')) return;
+    if (e.target.closest?.('#sidebar, #inspector, #toggle-sidebar, #toggle-inspector, .menu, .modal-backdrop, .ctx-panel')) return;
+    c.remove('peek-sidebar', 'peek-inspector');
+  });
 
   const mod = state.info?.platform === 'darwin' ? '⌘' : 'Ctrl+';
-  add($('#new-session'), icon('compose'), h('span.nr-label', 'New session'), h('span.nr-kbd', `${mod}N`));
-  $('.search-row').prepend(icon('search'));
+  add($('#new-session'), icon('plus'), h('span.nr-label', 'New session'), h('span.nr-kbd', `${mod}N`));
+  add($('#new-chat'), icon('plus'), h('span.nr-label', 'New chat'), h('span.nr-kbd', `⇧${mod}N`));
+  for (const b of $('#area-tabs').children) add(b, h('span', b.dataset.area === 'chat' ? 'Chat' : 'Code'), h('span.at-dot'));
+  add($('#open-search'), icon('search'), h('span.nr-label', 'Search'), h('span.nr-kbd', `${mod}K`));
   add($('#open-scheduled'), icon('clock'), h('span.nr-label', 'Scheduled'));
   add($('#open-settings'), icon('gear'), 'Settings');
   if (api.isWeb) { // signed in from a browser (web access)
@@ -259,9 +287,10 @@ async function init() {
   }
   $('#toggle-sidebar').innerHTML = icons.sidebar;
   $('#toggle-inspector').innerHTML = icons.inspector;
+  $('#toggle-browser').innerHTML = icons.globe;
   $('#attach-btn').innerHTML = icons.plus;
   $('#mic-btn').innerHTML = icons.mic;
-  for (const b of [$('#toggle-sidebar'), $('#toggle-inspector'), $('#attach-btn'), $('#mic-btn')]) b.classList.add('icon-btn-svg');
+  for (const b of [$('#toggle-sidebar'), $('#toggle-inspector'), $('#toggle-browser'), $('#attach-btn'), $('#mic-btn')]) b.classList.add('icon-btn-svg');
 
   bindUi();
   window.__opDebug = { addAttachments, state, transcript, showLocalNetworkDialog }; // used by automated UI checks
@@ -276,10 +305,16 @@ async function init() {
   api.on('localnet', (ev) => showLocalNetworkDialog(ev));
   api.mcp.status().then((s) => { state.mcp = s; }).catch(() => {});
 
+  try { state.areas = parseAreas(localStorage.getItem(AREA_KEY)); } catch {}
+  try { state.subOpen = parseSubOpen(localStorage.getItem(SUB_OPEN_KEY)); } catch {}
   await refreshSessions();
-  const last = state.sessions[0];
-  if (last && Date.now() - last.updatedAt < 6 * 3600e3) await openSession(last.id);
-  else await newSession({ projectId: state.config.lastProjectId });
+  // Back to the area and the session that were open last; with nothing remembered, a recently used session or a new one.
+  const area = startArea(state.sessions, state.areas);
+  setArea(area);
+  const last = sessionToOpen(state.sessions, state.areas, area, { freshMs: 6 * 3600e3 });
+  // No folder picker at launch: a missing folder shows in the header and is asked about on first use.
+  if (last) await openSession(last, { ask: false }).catch(() => newIn(area));
+  else await newIn(area);
   el.input.focus();
 }
 
@@ -302,37 +337,106 @@ async function refreshSessions() {
   renderSessions();
 }
 
+// ------------------------------------------------------------------ areas (Chat | Code)
+/** Show an area's side of the sidebar (its list and its "New" button). Opening a session calls this too. */
+function setArea(area) {
+  state.areas = { ...state.areas, area };
+  el.app.dataset.area = area;
+  for (const b of $('#area-tabs').children) { const on = b.dataset.area === area; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; }
+  try { localStorage.setItem(AREA_KEY, JSON.stringify(state.areas)); } catch {}
+}
+
+/** A new session of an area's kind, without asking about a missing folder (some session has to be shown). */
+const newIn = (area) => (area === 'chat' ? newChat() : newSession({}, { ask: false }));
+
+/** The Chat or Code tab was chosen: show its list and go back to the session last open there. */
+async function switchArea(area) {
+  if (state.areas.area === area && areaOf(state.current) === area) return;
+  const remembered = state.areas.last[area];
+  setArea(area);
+  renderSessions();
+  if (areaOf(state.current) === area) return;
+  const listed = sessionToOpen(state.sessions, state.areas, area);
+  // A session started this run but not used yet isn't listed; it is still there to go back to.
+  if (remembered && remembered !== listed) { try { await openSession(remembered, { ask: false }); return; } catch {} }
+  if (listed) await openSession(listed, { ask: false }).catch(() => newIn(area));
+  else await newIn(area);
+}
+
 const SHOW_PER_PROJECT = 8;
-const projectOf = (s) => (s?.projectId && state.projects?.find((p) => p.id === s.projectId)) || state.projects?.find((p) => p.isDefault);
+const isChat = (s) => s?.kind === 'chat';
+/** A session's project (Default when it has none); a chat has no project. */
+const projectOf = (s) => (isChat(s) ? null : (s?.projectId && state.projects?.find((p) => p.id === s.projectId)) || state.projects?.find((p) => p.isDefault));
 
 function renderSessions() {
-  const q = el.search.value.trim();
   const list = el.sessionList;
   const scroll = list.scrollTop;
   list.textContent = '';
   let items = state.sessions;
   if (state.current && !items.find((s) => s.id === state.current.id) && state.current.messages.length) {
-    items = [{ id: state.current.id, title: state.current.title, cwd: state.current.cwd, projectId: projectOf(state.current)?.id, updatedAt: state.current.updatedAt }, ...items];
+    items = [{ id: state.current.id, title: state.current.title, kind: state.current.kind, cwd: state.current.cwd, projectId: projectOf(state.current)?.id, updatedAt: state.current.updatedAt }, ...items];
   }
-  const projects = state.projects || [];
   const frag = document.createDocumentFragment();
-  add(frag, h('div.session-group.projects-head', h('span', 'Projects'),
-    h('button.btn.btn-icon.ph-add', { title: 'New project…', on: { click: () => addProject() } }, icon('plus'))));
+  const area = state.areas.area;
+  const chats = items.filter(isChat), coding = items.filter((s) => !isChat(s));
+  // Searching is in the search window (⌘K); the sidebar lists one area.
+  if (area === 'chat') addChats(frag, chats, '');
+  else addProjects(frag, coding, '');
+  add(list, frag);
+  list.scrollTop = scroll;
+  // A dot on the other tab while something there is working or waiting for approval.
+  const busy = areaActivity(items, sessionActivity);
+  for (const b of $('#area-tabs').children) {
+    const act = b.dataset.area === area ? null : busy[b.dataset.area];
+    b.classList.toggle('is-running', act === 'running');
+    b.classList.toggle('is-waiting', act === 'waiting');
+    b.querySelector('.at-dot')?.setAttribute('title', act === 'waiting' ? 'Needs your approval' : act ? 'Working…' : '');
+  }
+}
+
+/** The Chat area's list: pinned chats, then the rest by day, most recent first. Returns how many rows it added. */
+function addChats(frag, chats, q) {
+  if (q) {
+    chats = chats.map((s) => [s, fuzzy(q, s.title || '')]).filter(([, sc]) => sc >= 0).sort((a, b) => b[1] - a[1]).map(([s]) => s);
+    if (!chats.length) return 0;
+    add(frag, h('div.session-group.projects-head.chats-head', h('span', 'Chat')));
+    for (const s of chats) add(frag, sessionItem(s, { kind: true }));
+    return chats.length;
+  }
+  if (!chats.length) {
+    add(frag, h('button.project-empty.chats-empty', { on: { click: () => newChat() } }, 'No chats yet — start one'));
+    return 0;
+  }
+  chats = [...chats].sort((a, b) => (!!b.pinned - !!a.pinned) || (b.updatedAt || 0) - (a.updatedAt || 0));
+  let group = null;
+  for (const s of chats) {
+    const g = s.pinned ? 'Pinned' : timeGroup(s.updatedAt || Date.now());
+    if (g !== group) { group = g; add(frag, h('div.session-group.chats-head', g)); }
+    add(frag, sessionItem(s));
+  }
+  return chats.length;
+}
+
+/** The Code area's list: projects with their sessions. Returns how many projects it showed. */
+function addProjects(frag, items, q) {
+  const projects = state.projects || [];
   let shown = 0;
+  const head = h('div.session-group.projects-head', h('span', q ? 'Code' : 'Projects'),
+    q ? null : h('button.btn.btn-icon.ph-add', { title: 'New project…', on: { click: () => addProject() } }, icon('plus')));
   for (const p of projects) {
     let mine = items.filter((s) => (s.projectId || 'default') === p.id || (!projects.some((x) => x.id === s.projectId) && p.isDefault));
     const nameHit = q && fuzzy(q, `${p.name} ${p.cwd}`) >= 0;
     if (q && !nameHit) mine = mine.map((s) => [s, fuzzy(q, s.title || '')]).filter(([, sc]) => sc >= 0).sort((a, b) => b[1] - a[1]).map(([s]) => s);
     if (q && !nameHit && !mine.length) continue;
-    shown++;
+    if (!shown++) add(frag, head);
     const collapsed = !q && p.collapsed;
     const isCurrent = projectOf(state.current)?.id === p.id;
     const busy = mine.some((s) => sessionActivity(s.id));
-    const head = h('div.project-head' + (isCurrent ? '.current' : '') + (collapsed ? '.collapsed' : ''), {
-      title: p.cwd, 'data-project-id': p.id,
+    const row = h('div.project-head' + (isCurrent ? '.current' : '') + (collapsed ? '.collapsed' : '') + (p.missing ? '.missing' : ''), {
+      title: p.missing ? `${p.cwd}\nThis folder no longer exists` : p.cwd, 'data-project-id': p.id,
       on: {
         click: () => toggleProject(p),
-        contextmenu: (e) => { e.preventDefault(); projectMenu(head, p, mine.length); },
+        contextmenu: (e) => { e.preventDefault(); projectMenu(row, p, mine.length); },
       },
     },
       h('span.ph-chevron', icon('chevron')),
@@ -341,19 +445,18 @@ function renderSessions() {
       h('div.ph-actions',
         h('button.btn.btn-icon', { title: 'Project options', on: { click: (e) => { e.stopPropagation(); projectMenu(e.currentTarget, p, mine.length); } } }, icon('more')),
         h('button.btn.btn-icon', { title: `New session in ${p.name}`, on: { click: (e) => { e.stopPropagation(); newSession({ projectId: p.id }); } } }, icon('compose'))));
-    add(frag, head);
+    add(frag, row);
     if (collapsed) continue;
     const limit = q || state.expandedProjects?.has(p.id) ? Infinity : SHOW_PER_PROJECT;
     const visible = mine.filter((s, i) => i < limit || s.id === state.current?.id);
-    for (const s of visible) add(frag, sessionItem(s));
+    for (const s of visible) { add(frag, sessionItem(s, { kind: !!q })); if (!q) addSubagentRows(frag, s); }
     if (visible.length < mine.length) {
       add(frag, h('button.project-more', { on: { click: () => { (state.expandedProjects ||= new Set()).add(p.id); renderSessions(); } } }, `Show ${mine.length - visible.length} more`));
     }
     if (!mine.length) add(frag, h('button.project-empty', { on: { click: () => newSession({ projectId: p.id }) } }, 'No sessions — start one'));
   }
-  if (q && !shown) add(frag, h('div.insp-empty', { style: { padding: '12px 8px' } }, 'No matching sessions'));
-  add(list, frag);
-  list.scrollTop = scroll;
+  if (!q && !shown) add(frag, head); // no projects yet: the heading still offers "New project…"
+  return shown;
 }
 
 /** What a session is doing, for its sidebar row: 'waiting' | 'running' | 'background' | null. */
@@ -377,13 +480,14 @@ function updateSessionStatus(id) {
   if (st) st.title = activityLabel(id);
 }
 
-function sessionItem(s) {
+/** A sidebar row. `kind` (search results, which mix both areas) labels it Chat or Code in place of its age. */
+function sessionItem(s, { kind = false } = {}) {
   const act = sessionActivity(s.id);
   const run = !!act;
   const wait = act === 'waiting';
   const item = h('div.session-item' + (state.current?.id === s.id ? '.active' : '') + (act ? '.is-' + act : ''), {
     'data-session-id': s.id,
-    title: act ? `${s.title || 'Untitled'} — ${activityLabel(s.id)}` : s.title,
+    title: act ? `${s.title || 'Untitled'} — ${activityLabel(s.id)}` : kind ? `${s.title || 'Untitled'} — ${isChat(s) ? 'Chat' : `Code · ${projectOf(s)?.name || basename(s.cwd)}`}` : s.title,
     on: {
       click: () => openSession(s.id),
       dblclick: (e) => { e.preventDefault(); renameSession(s.id); },
@@ -395,7 +499,8 @@ function sessionItem(s) {
     wait ? h('span.s-badge', 'Approve') : null,
     s.pinned && !run && !wait ? h('span.pinned-icon', { title: 'Pinned' }, icon('pin')) : null,
     s.scheduledTaskId && !s.pinned && !run && !wait ? h('span.pinned-icon', { title: 'Started by a scheduled task' }, icon('clock')) : null,
-    s.updatedAt && !run && !wait ? h('span.s-time', shortTime(s.updatedAt)) : null,
+    subToggle(s, kind),
+    kind && !run && !wait ? h('span.s-time.s-kind', isChat(s) ? 'Chat' : 'Code') : s.updatedAt && !run && !wait ? h('span.s-time', shortTime(s.updatedAt)) : null,
     h('div.s-actions',
       h('button.btn.btn-icon', { title: 'More', on: { click: (e) => { e.stopPropagation(); sessionMenu(e.currentTarget, s); } } }, icon('more')),
       h('button.btn.btn-icon', { title: 'Delete', on: { click: async (e) => { e.stopPropagation(); await deleteSession(s.id); } } }, icon('trash'))),
@@ -437,25 +542,29 @@ async function setSessionTitle(id, title) {
   refreshSessions();
 }
 
-function sessionMenu(anchor, s) {
+/** A session's menu. From the search window: `open` adds Open, `rename` renames there, `onClose` follows the menu. */
+function sessionMenu(anchor, s, { open, rename, onClose } = {}) {
   const cur = projectOf(s);
   openMenu(anchor, {
-    alignLeft: true, width: 240,
+    alignLeft: true, width: 240, onClose,
     items: () => [
-      { label: 'Rename…', onSelect: () => renameSession(s.id) },
-      { label: s.pinned ? 'Unpin' : 'Pin to top of project', onSelect: async () => { await api.session.update(s.id, { pinned: !s.pinned }); refreshSessions(); } },
-      ...state.projects.map((p) => ({ section: 'Move to project', label: p.name, desc: shortPath(p.cwd), checked: p.id === cur?.id, onSelect: () => p.id !== cur?.id && moveSession(s.id, p.id) })),
-      { section: ' ', label: 'Delete session', onSelect: () => deleteSession(s.id) },
+      ...(open ? [{ label: isChat(s) ? 'Open chat' : 'Open session', meta: '↵', onSelect: open }] : []),
+      { label: 'Rename…', onSelect: () => (rename ? rename() : renameSession(s.id)) },
+      { label: s.pinned ? 'Unpin' : isChat(s) ? 'Pin to top' : 'Pin to top of project', onSelect: async () => { await api.session.update(s.id, { pinned: !s.pinned }); refreshSessions(); } },
+      ...(isChat(s) ? [] : state.projects.map((p) => ({ section: 'Move to project', label: p.name, desc: shortPath(p.cwd), checked: p.id === cur?.id, onSelect: () => p.id !== cur?.id && moveSession(s.id, p.id) }))),
+      ...(() => { const n = subsOf(s.id).filter((r) => r.status !== 'running').length; return n ? [{ section: ' ', label: 'Clear finished sub-agents', desc: `${n} sub-agent${n === 1 ? '' : 's'} and ${n === 1 ? 'its transcript' : 'their transcripts'}`, onSelect: () => clearSubagents(s.id) }] : []; })(),
+      { section: ' ', label: isChat(s) ? 'Delete chat' : 'Delete session', onSelect: () => deleteSession(s.id) },
     ],
   });
 }
 
-function projectMenu(anchor, p, count) {
+function projectMenu(anchor, p, count, { open, rename, close, onClose } = {}) {
   openMenu(anchor, {
-    alignLeft: true, width: 240,
+    alignLeft: true, width: 240, onClose,
     items: () => [
-      { label: 'New session', onSelect: () => newSession({ projectId: p.id }) },
-      { label: 'Rename…', onSelect: () => renameProject(p) },
+      ...(open ? [{ label: 'Open project', meta: '↵', onSelect: open }] : []),
+      { label: 'New session', onSelect: () => { close?.(); newSession({ projectId: p.id }); } },
+      { label: 'Rename…', onSelect: () => (rename ? rename() : renameProject(p)) },
       { label: 'Change workspace folder…', desc: shortPath(p.cwd), onSelect: () => changeProjectFolder(p) },
       { label: 'Show in Finder', onSelect: () => api.shell.openPath(p.cwd) },
       ...(p.isDefault ? [] : [{ label: 'Remove project…', desc: count ? `Its ${count} session${count === 1 ? '' : 's'} move to ${defaultProject().name}` : 'The folder is not deleted', onSelect: () => removeProject(p, count) }]),
@@ -509,12 +618,37 @@ function renameProject(p) {
 }
 
 async function changeProjectFolder(p) {
-  const dir = await api.projects.pickFolder(p.id);
-  if (!dir || dir === p.cwd) return;
+  const dir = await api.projects.pickFolder(p.id, p);
+  if (!dir || dir === p.cwd) return false;
   const other = state.projects.find((x) => x.cwd === dir && x.id !== p.id);
-  if (other && !confirm(`“${other.name}” already uses ${dir}. Use it for “${p.name}” too?`)) return;
+  if (other && !confirm(`“${other.name}” already uses ${dir}. Use it for “${p.name}” too?`)) return false;
   await api.projects.update(p.id, { cwd: dir });
   await afterProjectChange();
+  return true;
+}
+
+const missingFolderText = (p) => `The folder for “${p.name}” no longer exists: ${p.cwd}`;
+
+/**
+ * Before working in a project: if its folder is gone, say so and ask for a different one.
+ * Resolves true when the folder is there (or was just replaced); false leaves everything as it was.
+ */
+async function ensureWorkspace(p) {
+  if (!p) return true;
+  const fresh = (await api.projects.list().catch(() => null))?.find((x) => x.id === p.id);
+  if (!fresh) return true;
+  if (!fresh.missing) {
+    if (p.missing) await afterProjectChange(); // it came back (a drive was reconnected): drop the warning
+    return true;
+  }
+  if (!p.missing) { state.projects = state.projects.map((x) => (x.id === fresh.id ? fresh : x)); renderSessions(); if (state.current) { renderHeader(); renderInspector(); } }
+  if (state.askingFolder) return false; // one picker at a time
+  state.askingFolder = true;
+  try {
+    if (await changeProjectFolder(fresh)) { toast(`“${fresh.name}” now uses ${shortPath(projectOf({ projectId: fresh.id })?.cwd || '')}`); return true; }
+  } catch (e) { toast(e.message, true); return false; } finally { state.askingFolder = false; }
+  toast(`${missingFolderText(fresh)}. Choose a different folder to keep working in this project.`, true);
+  return false;
 }
 
 async function removeProject(p, count) {
@@ -543,7 +677,7 @@ async function afterProjectChange() {
     state.current.cwd = p.cwd;
   }
   renderHeader(); renderTranscript(); renderInspector();
-  if (!state.current.messages.length && state.current.cwd) { const cur = state.current; api.workspace.starters(cur.cwd).then((l) => { transcript.setStarters(l); useStarterSuggestion(cur, l); }).catch(() => {}); }
+  if (!state.current.messages.length && state.current.cwd && !isChat(state.current)) { const cur = state.current; api.workspace.starters(cur.cwd).then((l) => { transcript.setStarters(l); useStarterSuggestion(cur, l); }).catch(() => {}); }
 }
 
 /** Compact age for the session list: now, 5m, 3h, Mon, Nov 3. */
@@ -559,36 +693,62 @@ function shortTime(ts) {
 
 async function deleteSession(id) {
   const s = state.sessions.find((x) => x.id === id);
-  if (!confirm(`Delete “${s?.title || 'this session'}”? This cannot be undone.`)) return;
+  if (!confirm(`Delete “${s?.title || (isChat(s) ? 'this chat' : 'this session')}”? This cannot be undone.`)) return;
+  const area = areaOf(s || (state.current?.id === id ? state.current : null));
   await api.session.delete(id);
   state.running.delete(id);
+  if (state.subOpen[id] != null) setSubOpen(id, undefined);
   if (state.current?.id === id) {
     state.current = null;
     await refreshSessions();
-    if (state.sessions[0]) await openSession(state.sessions[0].id); else await newSession();
+    // Stay in the area the deleted one was in.
+    const next = sessionToOpen(state.sessions, { last: {} }, area);
+    if (next) await openSession(next, { ask: false }); else await newIn(area);
   } else refreshSessions();
 }
 
-/** New session in a project: `{ projectId }`, `{ cwd }` (that folder's project, created if needed), or the current one. */
-async function newSession(where = {}) {
+/**
+ * New session in a project: `{ projectId }`, `{ cwd }` (that folder's project, created if needed), or the current one.
+ * A project whose folder is gone asks for another folder first; `ask: false` (startup, or when some session
+ * has to be shown) skips that, and the question comes when the session is used.
+ */
+async function newSession(where = {}, { ask = true } = {}) {
   if (typeof where === 'string') where = { cwd: where };
   if (!where.cwd && !where.projectId) where = { projectId: projectOf(state.current)?.id || state.config.lastProjectId };
+  if (ask && !where.cwd && !(await ensureWorkspace(projectOf({ projectId: where.projectId })))) return;
   const s = await api.session.create(where);
   if (where.cwd || !state.projects?.some((p) => p.id === (s.projectId || 'default'))) await refreshSessions();
   await showSession({ ...s, running: false, changesSummary: [], pendingPermissions: [] });
   el.input.focus();
 }
 
-async function openSession(id) {
+/** New chat: a conversation outside any project, without the coding tools. */
+async function newChat() {
+  const s = await api.session.create({ kind: 'chat' });
+  await showSession({ ...s, running: false, changesSummary: [], pendingPermissions: [] });
+  el.input.focus();
+}
+
+async function openSession(id, { ask = true } = {}) {
   stopReading();
+  if (state.subView) closeSubView({ render: state.current?.id === id });
   if (state.current?.id === id) return;
   const s = await api.session.load(id);
   await showSession(s);
+  // Its folder is gone: the session still opens (to read it), and Operator asks for another folder.
+  if (ask && !isChat(s)) await ensureWorkspace(projectOf(s));
 }
 
 async function showSession(s) {
+  if (state.subView) closeSubView({ render: false });
   if (state.current && el.input.value.trim()) (state.drafts ||= {})[state.current.id] = el.input.value;
   state.current = s;
+  noteOpened(s.id); // for Recents in the search window
+  // Its area comes with it: opened from search, a scheduled run or a notification, the sidebar follows.
+  state.areas = withOpened(state.areas, s);
+  setArea(state.areas.area);
+  el.app.classList.toggle('is-chat', isChat(s));
+  el.app.classList.remove('peek-sidebar'); // picked from the sidebar shown over the conversation: get out of the way
   transcript.view = viewOf(s).id;
   el.input.value = state.drafts?.[s.id] || '';
   autosize();
@@ -605,7 +765,6 @@ async function showSession(s) {
   renderSuggestion();
   ensureSuggestion(s);
   renderConnectorChips();
-  renderBgLine();
   transcript.setJobs(s.jobs || []);
   refreshContextWindow();
 }
@@ -617,11 +776,13 @@ function renderTranscript() {
     const p = currentProvider();
     transcript.showEmpty({
       cwd: s.cwd,
+      chat: isChat(s),
       needsSetup: !p || (!p.hasKey && p.auth !== 'anthropic-signin' && !/localhost|127\.0\.0\.1/.test(p.baseURL || '')) || !(s.model || p.defaultModel),
       onSetup: () => showSettings(),
       onSuggestion: (text) => { el.input.value = text; submit(); },
     });
-    if (s.cwd) api.workspace.starters(s.cwd).then((list) => { if (state.current === s) { transcript.setStarters(list); useStarterSuggestion(s, list); } }).catch(() => {});
+    if (isChat(s)) { s.starterSuggestion = ''; renderSuggestion(); }
+    else if (s.cwd) api.workspace.starters(s.cwd).then((list) => { if (state.current === s) { transcript.setStarters(list); useStarterSuggestion(s, list); } }).catch(() => {});
   } else transcript.renderAll(s.messages, { pendingPermissions: s.pendingPermissions || [] });
   if (s.pendingPermissions?.length) state.waiting.add(s.id);
 }
@@ -635,11 +796,13 @@ function currentProvider() {
 function renderHeader() {
   const s = state.current;
   renderViewBtn();
-  el.title.textContent = s.title || 'New session';
+  el.title.textContent = s.title || (isChat(s) ? 'New chat' : 'New session');
   el.workspace.textContent = '';
+  el.workspace.classList.toggle('hidden', isChat(s));
   const proj = projectOf(s);
   add(el.workspace, icon('folder'), proj?.name || basename(s.cwd) || 'Choose folder');
-  el.workspace.title = `${proj ? `Project: ${proj.name}\n` : ''}${s.cwd}`;
+  el.workspace.classList.toggle('missing', !!proj?.missing);
+  el.workspace.title = `${proj ? `Project: ${proj.name}\n` : ''}${s.cwd}${proj?.missing ? '\nThis folder no longer exists' : ''}`;
   renderControls();
 }
 
@@ -653,16 +816,16 @@ function renderControls() {
   const model = s.model || p?.defaultModel;
   el.modelBtn.textContent = '';
   const mk = makerOf(model);
-  add(el.modelBtn, monogram(mk, 'mb-mono'), h('span', shortModel(model)), h('span.chev', '▾'));
+  add(el.modelBtn, monogram(mk, 'mb-mono'), h('span.ctl-label', shortModel(model)), h('span.chev', '▾'));
   el.modelBtn.title = `${p?.name || ''} · ${model || 'no model'}`;
   const e = effortOf(s);
   el.effortBtn.textContent = '';
-  add(el.effortBtn, icon('brain'), h('span', e.short), h('span.chev', '▾'));
+  add(el.effortBtn, icon('brain'), h('span.ctl-label', e.short), h('span.chev', '▾'));
   el.effortBtn.classList.toggle('ctl-off', e.id === 'off');
   const m = MODES.find((x) => x.id === s.mode) || MODES[0];
   el.modeBtn.textContent = '';
-  el.modeBtn.className = `ctl-btn mode-${m.id}`;
-  add(el.modeBtn, h('span', m.label), h('span.chev', '▾'));
+  el.modeBtn.className = `ctl-btn mode-${m.id}${isChat(s) ? ' hidden' : ''}`; // a chat has no files or commands to approve
+  add(el.modeBtn, h('span.mode-dot'), h('span.ctl-label', m.label), h('span.chev', '▾'));
   el.modeBtn.title = `${m.long}: ${m.hint} (⇧Tab to cycle)`;
 }
 
@@ -767,6 +930,7 @@ function openModeMenu() {
 
 async function setMode(mode) {
   if (!state.current) return;
+  if (isChat(state.current)) { toast('Approval modes apply to coding sessions. A chat has no files or commands.', true); return; }
   state.current.mode = mode;
   await api.session.update(state.current.id, { mode });
   renderHeader();
@@ -780,17 +944,33 @@ function inspSection(title, { meta, actions, cls = '' } = {}, ...body) {
     ...body);
 }
 
+/** Carry on with a task list that was left unfinished (an interrupted run, an error, a restart). */
+async function resumeTasks() {
+  const s = state.current;
+  if (!s || state.running.has(s.id)) return;
+  state.running.set(s.id, { status: 'Thinking…', startedAt: Date.now() });
+  renderStatus(); renderInspector();
+  try { await api.session.resumeTasks(s.id); }
+  catch (e) { state.running.delete(s.id); renderStatus(); renderInspector(); toast(e.message, true); }
+}
+
 function renderInspector() {
-  renderTaskDock();
   const s = state.current;
   const box = el.inspector;
   box.textContent = '';
   if (!s) return;
   // Tasks
-  const todos = s.todos || [];
+  // A list with nothing left to do is finished: it stays in the conversation, not here.
+  const open = (s.todos || []).filter((t) => t.status === 'pending' || t.status === 'in_progress').length;
+  const todos = open ? s.todos : [];
+  const resumable = open && !state.running.has(s.id);
   const done = todos.filter((t) => t.status === 'completed').length;
   const counted = todos.filter((t) => t.status !== 'cancelled').length;
-  add(box, inspSection('Tasks', { meta: todos.length ? `${done} of ${counted}` : '' },
+  const chat = isChat(s); // no project: nothing to track, change or open
+  if (!chat) add(box, inspSection('Tasks', {
+    meta: todos.length ? `${done} of ${counted}` : '',
+    actions: resumable ? h('button.btn.btn-sm.btn-ghost', { title: `Carry on with the ${open} unfinished task${open === 1 ? '' : 's'}`, on: { click: () => resumeTasks() } }, 'Resume') : null,
+  },
     todos.length ? h('div.insp-progress', { title: `${done} of ${counted} done${counted < todos.length ? `, ${todos.length - counted} cancelled` : ''}` }, h('i', { style: { width: `${counted ? (done / counted) * 100 : 0}%` } })) : null,
     todos.length ? h('div.insp-todos', todos.map((t) => h(`div.todo.${['completed', 'in_progress', 'cancelled'].includes(t.status) ? t.status : 'pending'}`, { title: t.status === 'cancelled' ? 'Cancelled' : '' }, h('span.box', t.status === 'completed' ? icon('check') : t.status === 'cancelled' ? icon('x') : null), h('span', t.content))))
       : h('div.insp-empty', 'The agent will track its plan here.')));
@@ -799,7 +979,7 @@ function renderInspector() {
   const rel = (p) => (p.startsWith(s.cwd + '/') ? p.slice(s.cwd.length + 1) : p);
   const added = changes.reduce((n, c) => n + (c.added || 0), 0);
   const removed = changes.reduce((n, c) => n + (c.removed || 0), 0);
-  add(box, inspSection('Changes', {
+  if (!chat) add(box, inspSection('Changes', {
     meta: changes.length ? h('span.stat', `${changes.length} file${changes.length === 1 ? '' : 's'} `, h('span.add', `+${added}`), ' ', h('span.del', `-${removed}`)) : '',
     actions: changes.some((c) => c.revertible) ? h('button.btn.btn-icon.insp-btn', { title: 'Revert all: restore every file to its state before this session changed it', 'aria-label': 'Revert all', on: { click: () => revert() } }, icon('undo')) : null,
   },
@@ -823,11 +1003,11 @@ function renderInspector() {
   add(box, inspSection('Context', {
     meta: `${pct < 1 && used ? '<1' : pct.toFixed(0)}%`,
     actions: [
-      h('button.btn.btn-icon.insp-btn.ctx-refresh', { title: 'Check the model’s context window again', 'aria-label': 'Check context window again', on: { click: async (e) => { const b = e.currentTarget; b.classList.add('spinning'); await refreshContextWindow({ fresh: true }); b.classList.remove('spinning'); } } }, icon('rewind')),
+      h('button.btn.btn-icon.insp-btn.ctx-refresh', { title: 'Check the model’s context window again', 'aria-label': 'Check context window again', on: { click: async (e) => { const b = e.currentTarget; b.classList.add('spinning'); await refreshContextWindow({ fresh: true, forget: true }); b.classList.remove('spinning'); } } }, icon('rewind')),
       h('button.btn.btn-sm.btn-ghost', { on: { click: (e) => showContext(e.currentTarget) } }, 'Details'),
       h('button.btn.btn-sm.btn-ghost', { on: { click: () => runCommand('/compact') }, disabled: !s.messages.length }, 'Compact')],
   },
-  h('div.ctx-figure', h('b', fmtTokens(used)), h('span', ` of ${fmtTokens(win)} tokens`)),
+  h('div.ctx-figure', h('b', fmtTokens(used)), ' of ', h('button.ctx-win', { title: 'Set this model’s context window by hand', on: { click: (e) => editContextWindow(e.currentTarget, s, win) } }, fmtTokens(win)), ' tokens'),
   ctxBar(s, win, pct),
   h('div.insp-note', `${CTX_SOURCES[s.contextSource] || 'Detecting window size…'} · ${state.config.autoCompact !== false ? `auto-compacts at ${Math.round((state.config.compactThreshold || 0.85) * 100)}%` : 'auto-compact off'}`)));
   // Usage
@@ -839,13 +1019,19 @@ function renderInspector() {
   const rules = s.rules || [];
   if (rules.length) {
     add(box, inspSection('Allowed this session', { meta: String(rules.length) },
-      rules.map((r) => h('div.rule', h('span', r.prefix ? `${r.tool}: ${r.prefix} *` : r.tool)))));
+      rules.map((r) => h('div.rule', h('span', r.origin ? `browser: ${r.origin.replace(/^https?:\/\/(www\.)?/, '')}` : r.prefix ? `${r.tool}: ${r.prefix} *` : r.tool)))));
   }
   // Workspace
-  add(box, inspSection('Workspace', {},
+  if (chat) add(box, inspSection('Chat', {},
+    h('div.insp-empty', 'Outside your projects: no files or commands.'),
+    h('div.ws-actions', h('button.btn.btn-sm', { on: { click: () => runCommand('/export') }, disabled: !s.messages.length }, icon('file'), 'Export'))));
+  else add(box, inspSection('Workspace', {},
     h('div.ws-row', { title: s.cwd }, icon('folder'), h('div.ws-text', h('span.ws-name', basename(s.cwd)), h('span.ws-path', '\u200e' + (state.info?.home && s.cwd.startsWith(state.info.home + '/') ? '~' + s.cwd.slice(state.info.home.length) : s.cwd)))),
+    projectOf(s)?.missing ? h('div.ws-missing', 'This folder no longer exists. Choose a different one to keep working here.') : null,
     h('div.ws-actions',
-      h('button.btn.btn-sm', { on: { click: () => api.shell.openPath(s.cwd) } }, icon('folder'), 'Open folder'),
+      projectOf(s)?.missing
+        ? h('button.btn.btn-sm', { on: { click: () => ensureWorkspace(projectOf(s)) } }, icon('folder'), 'Choose folder…')
+        : h('button.btn.btn-sm', { on: { click: async () => { if (await ensureWorkspace(projectOf(s))) api.shell.openPath(state.current.cwd).catch((e) => toast(e.message, true)); } } }, icon('folder'), 'Open folder'),
       h('button.btn.btn-sm', { on: { click: () => runCommand('/export') }, disabled: !s.messages.length }, icon('file'), 'Export'))));
 }
 
@@ -1010,89 +1196,292 @@ function renderCtx() {
 
 // ------------------------------------------------------------------ status
 let statusTimer;
-// ------------------------------------------------------------------ task dock
-// The live task list, pinned above the message box while there's work in progress (like Claude Code).
-const dockPref = { get() { try { return localStorage.getItem('taskDockCollapsed') === '1'; } catch { return false; } }, set(v) { try { localStorage.setItem('taskDockCollapsed', v ? '1' : '0'); } catch {} } };
-
-function renderTaskDock() {
-  const s = state.current;
-  const todos = s?.todos || [];
-  const open = todos.filter((t) => t.status === 'pending' || t.status === 'in_progress');
-  const dock = el.taskDock;
-  // Showing, hiding or resizing the dock changes the chat's height: stay pinned to the latest message.
-  const keepBottom = () => { if (transcript.stickToBottom) transcript.scrollToBottom(true); };
-  const hide = () => {
-    clearTimeout(dock._hideTimer); dock._hideTimer = 0;
-    if (!dock.classList.contains('hidden')) { dock.classList.add('hidden'); keepBottom(); }
-    dock.dataset.sig = '';
-  };
-  const switched = dock._sessionId !== s?.id;
-  dock._sessionId = s?.id;
-  if (!todos.length) { hide(); return; }
-  // Everything done (or cancelled): nothing left to track. If the list is showing, let the last
-  // checkmark land first, then hide it (once: this runs on every status update).
-  if (!open.length) {
-    if (dock.classList.contains('hidden') || switched) { hide(); return; }
-    if (!dock._hideTimer) dock._hideTimer = setTimeout(hide, 1500);
-  } else if (dock._hideTimer) { clearTimeout(dock._hideTimer); dock._hideTimer = 0; }
-  const sig = JSON.stringify([todos, dockPref.get()]);
-  const wasHidden = dock.classList.contains('hidden');
-  dock.classList.remove('hidden');
-  if (dock.dataset.sig === sig) { if (wasHidden) keepBottom(); return; }
-  const prev = dock._todos;
-  dock._todos = todos;
-  dock.dataset.sig = sig;
-  const collapsed = dockPref.get();
-  const done = todos.filter((t) => t.status === 'completed').length;
-  const counted = todos.filter((t) => t.status !== 'cancelled').length;
-  const current = todos.find((t) => t.status === 'in_progress') || open[0];
-  dock.classList.toggle('collapsed', collapsed);
-  fill(dock, 
-    h('button.td-head', { title: collapsed ? 'Show tasks' : 'Hide tasks', on: { click: () => { dockPref.set(!collapsed); renderTaskDock(); } } },
-      icon('chevron', 'td-chev'),
-      h('span.td-title', 'Tasks'),
-      h('span.td-count', `${done}/${counted}`),
-      h('span.td-bar', h('i', { style: { width: `${counted ? (done / counted) * 100 : 0}%` } })),
-      collapsed && current ? h('span.td-current', current.status === 'in_progress' ? h('span.td-spin') : null, h('span.td-current-text', current.content)) : h('span.td-spacer')),
-    collapsed ? null : h('div.td-body', renderTodoList(todos, prev)));
-  keepBottom();
+// The status line says what the agent is doing. Tool calls arrive already described ("Reading
+// agent.js…"). While it waits on the model or the model is reasoning, there is no tool to name,
+// so say what the work is about: the heading the model just wrote in its reasoning, else the task
+// in progress, else that we are waiting on the model.
+function reasoningTopic() {
+  let a;
+  for (const x of transcript.assistants.values()) a = x;
+  if (!a?.reasoning || !a.reasoningEl?.classList.contains('live')) return '';
+  const heads = [...a.reasoning.matchAll(/^[ \t]*(?:\*\*([^*\n]+)\*\*|#{1,4}[ \t]+([^\n]+?))[ \t]*$/gm)];
+  const hd = heads.at(-1);
+  return hd ? (hd[1] || hd[2]).replace(/[:.…\s]+$/, '').trim() : '';
 }
+const clipStatus = (t) => (t.length > 80 ? t.slice(0, 79).trimEnd() + '…' : t);
 
-// Each time the model starts thinking or reasoning, the status line picks one of these words and
-// keeps it until that phase ends; the next phase gets a different word. Concrete states such as
-// "Running bash…" are shown as-is.
-const STATUS_WORDS = {
-  // Waiting on the model: calm, reflective, casual.
-  thinking: ['Thinking', 'Pondering', 'Mulling it over', 'Deliberating', 'Ruminating', 'Cogitating', 'Puzzling', 'Wondering', 'Musing', 'Brainstorming', 'Daydreaming', 'Mulling'],
-  // The model is streaming its reasoning: analysis and problem-solving.
-  reasoning: ['Reasoning', 'Analyzing', 'Evaluating', 'Calculating', 'Synthesizing', 'Deliberating', 'Ruminating', 'Cogitating', 'Pondering'],
-};
-let statusWord = null; // { phase, word } for the phase in progress
-let lastWord = null; // so consecutive phases don't repeat a word
-
-function phaseOf(label) {
-  if (state.config.statusWords === false) return null;
-  if (label === 'Thinking…') return 'thinking';
-  if (label === 'Reasoning…') return 'reasoning';
-  return null;
-}
-
-/** The label to show. A new thinking/reasoning phase picks a word; it stays until the phase ends. Returns [text, changed]. */
 function statusLabel(label) {
-  const phase = phaseOf(label);
-  if (!phase) { statusWord = null; return [label, false]; }
-  if (statusWord?.phase === phase) return [`${statusWord.word}…`, false];
-  const words = STATUS_WORDS[phase];
-  let word;
-  do word = words[Math.floor(Math.random() * words.length)]; while (word === lastWord && words.length > 1);
-  statusWord = { phase, word };
-  lastWord = word;
-  return [`${word}…`, true];
+  if (label !== 'Thinking…' && label !== 'Reasoning…') return label;
+  const s = state.current;
+  const task = (s?.todos || []).find((t) => t.status === 'in_progress')?.content;
+  const topic = label === 'Reasoning…' ? reasoningTopic() : '';
+  if (topic) return clipStatus(topic) + '…';
+  if (task) return clipStatus(String(task).replace(/[.…\s]+$/, '')) + '…';
+  if (label === 'Reasoning…') return 'Working out the next step…';
+  const model = shortModel(s?.model || currentProvider()?.defaultModel);
+  return s?.model || currentProvider()?.defaultModel ? `Waiting for ${model}…` : 'Waiting for the model…';
 }
+
+// ------------------------------------------------------------------ sub-agents (sidebar rows and read-only view)
+// Sub-agents a session started (the task tool) are listed as indented rows under it; one opens
+// read-only in the main pane, drawn by a second Transcript, with a way back to its session.
+const subsOf = (id) => (state.current?.id === id ? state.current.subagents : state.sessions.find((x) => x.id === id)?.subagents) || [];
+const subTitle = (r) => `${r.label || 'Sub-agent'} — ${r.status === 'running' ? r.last || 'Working…' : subStatusText(r)}${r.steps ? ` · ${r.steps} step${r.steps === 1 ? '' : 's'}` : ''}${r.background ? ' · in background' : ''}`;
+const viewedSub = (id) => (state.subView?.sessionId === id ? state.subView.subId : null);
+
+/** New sub-agent summaries for a session. Returns true when the sidebar needs redrawing. */
+function setSubagents(id, list) {
+  const before = subagentsKey(subsOf(id));
+  const listed = state.sessions.find((x) => x.id === id);
+  if (listed) listed.subagents = list;
+  if (state.current?.id === id) state.current.subagents = list;
+  if (subagentsKey(list) !== before) return true;
+  // Only progress changed: keep the tooltips current without rebuilding the list.
+  for (const r of list) { const row = el.sessionList.querySelector(`.sub-item[data-sub-id="${CSS.escape(r.id)}"]`); if (row) row.title = subTitle(r); }
+  return false;
+}
+
+const isSubOpen = (s) => subagentsOpen(subsOf(s.id), { choice: state.subOpen[s.id], parentRunning: state.running.has(s.id), activeId: viewedSub(s.id) });
+function setSubOpen(id, open) {
+  const known = new Set(state.sessions.map((x) => x.id));
+  state.subOpen = Object.fromEntries(Object.entries({ ...state.subOpen, [id]: open }).filter(([k]) => known.has(k) || k === id));
+  try { localStorage.setItem(SUB_OPEN_KEY, JSON.stringify(state.subOpen)); } catch {}
+  renderSessions();
+}
+
+/** The count and chevron at the end of a session row that has sub-agents. */
+function subToggle(s, kind) {
+  const list = subsOf(s.id);
+  if (kind || !list.length) return null;
+  const open = isSubOpen(s);
+  const n = list.length;
+  return h('button.s-subs' + (open ? '.open' : ''), {
+    title: `${open ? 'Hide' : 'Show'} ${n} sub-agent${n === 1 ? '' : 's'}`, 'aria-expanded': String(open),
+    on: { click: (e) => { e.stopPropagation(); setSubOpen(s.id, !open); }, dblclick: (e) => e.stopPropagation() },
+  }, h('span.s-subs-n', String(n)), icon('chevron'));
+}
+
+function addSubagentRows(frag, s) {
+  const list = subsOf(s.id);
+  if (!list.length || !isSubOpen(s)) return;
+  const activeId = viewedSub(s.id);
+  const { rows, hidden } = visibleSubagents(list, { all: state.subAll.has(s.id), activeId });
+  if (hidden) add(frag, h('button.project-more.sub-more', { on: { click: () => { state.subAll.add(s.id); renderSessions(); } } }, `Show ${hidden} earlier`));
+  for (const r of rows) add(frag, subItem(s, r, r.id === activeId));
+}
+
+function subItem(s, r, active) {
+  const item = h(`div.session-item.sub-item.sub-${r.status}` + (active ? '.active' : ''), {
+    'data-sub-id': r.id, title: subTitle(r),
+    on: { click: () => openSubView(s.id, r.id), contextmenu: (e) => { e.preventDefault(); subMenu(item, s, r); } },
+  },
+    h('span.sub-state', { 'aria-label': subStatusText(r), role: 'img' }, r.status === 'running' ? h('span.spin') : r.status === 'done' ? icon('check') : r.status === 'failed' ? icon('x') : h('span.sub-stopped')),
+    h('div.s-main', h('div.s-title', r.label || 'Sub-agent')),
+    r.status !== 'running' && r.ended ? h('span.s-time', shortTime(r.ended)) : null,
+    h('div.s-actions',
+      h('button.btn.btn-icon', { title: 'More', on: { click: (e) => { e.stopPropagation(); subMenu(e.currentTarget, s, r); } } }, icon('more')),
+      h('button.btn.btn-icon', { title: 'Delete sub-agent', on: { click: (e) => { e.stopPropagation(); deleteSubagent(s.id, r); } } }, icon('trash'))));
+  return item;
+}
+
+function subMenu(anchor, s, r) {
+  openMenu(anchor, {
+    alignLeft: true, width: 220,
+    items: () => {
+      const cur = subsOf(s.id).find((x) => x.id === r.id) || r;
+      const finished = subsOf(s.id).filter((x) => x.status !== 'running').length;
+      return [
+        ...(viewedSub(s.id) === r.id ? [] : [{ label: 'Open transcript', onSelect: () => openSubView(s.id, r.id) }]),
+        { label: 'Rename…', onSelect: () => renameSubagent(s.id, cur) },
+        ...(cur.status === 'running' && cur.jobId ? [{ label: 'Stop sub-agent', onSelect: () => stopSubagent(s.id, cur) }] : []),
+        { section: ' ', label: 'Delete sub-agent', onSelect: () => deleteSubagent(s.id, cur) },
+        ...(finished > (cur.status === 'running' ? 0 : 1) ? [{ label: 'Clear finished sub-agents', desc: `Deletes ${finished} and their transcripts`, onSelect: () => clearSubagents(s.id) }] : []),
+      ];
+    },
+  });
+}
+
+/** Runs a sub-agent action in the main process and shows the list it returns. */
+async function subagentAction(sessionId, name, ...args) {
+  const r = await api.session[name](sessionId, ...args);
+  if (r?.subagents && setSubagents(sessionId, r.subagents)) renderSessions();
+  return r?.result;
+}
+
+async function stopSubagent(sessionId, r) {
+  const ok = await subagentAction(sessionId, 'stopSubagent', r.id).catch(() => false);
+  toast(ok ? 'Stopped' : 'It had already finished');
+  if (state.subView?.subId === r.id) { subLastLoad = 0; refreshSubView(); }
+}
+
+async function deleteSubagent(sessionId, r) {
+  const running = r.status === 'running';
+  if (!confirm(`Delete sub-agent “${r.label || 'Sub-agent'}”?${running ? ' It is still working and will be stopped.' : ''} Its transcript is removed. This cannot be undone.`)) return;
+  if (state.subView?.sessionId === sessionId && state.subView.subId === r.id) closeSubView();
+  try { await subagentAction(sessionId, 'deleteSubagent', r.id); toast('Sub-agent deleted'); } catch (e) { toast(e.message, true); }
+}
+
+async function clearSubagents(sessionId) {
+  const finished = subsOf(sessionId).filter((x) => x.status !== 'running');
+  if (!finished.length) { toast('No finished sub-agents to clear.'); return; }
+  if (!confirm(`Delete ${finished.length} finished sub-agent${finished.length === 1 ? '' : 's'} and ${finished.length === 1 ? 'its transcript' : 'their transcripts'}? This cannot be undone.`)) return;
+  if (state.subView?.sessionId === sessionId && finished.some((x) => x.id === state.subView.subId)) closeSubView();
+  try { const n = await subagentAction(sessionId, 'clearSubagents'); toast(`Cleared ${n} sub-agent${n === 1 ? '' : 's'}`); } catch (e) { toast(e.message, true); }
+}
+
+/** Renames a sub-agent in place: on its row in the left pane, or in the view's bar when that's where it shows. */
+function renameSubagent(sessionId, r) {
+  const viewing = state.subView?.sessionId === sessionId && state.subView.subId === r.id;
+  const titleEl = (viewing && $('#sub-bar .sub-label')) || el.sessionList.querySelector(`.sub-item[data-sub-id="${CSS.escape(r.id)}"] .s-title`);
+  if (!titleEl) return;
+  const old = r.label || '';
+  const input = h('input.s-rename.sub-rename', { value: old, spellcheck: false, 'aria-label': 'Sub-agent name' });
+  titleEl.closest('.sub-item')?.classList.add('renaming');
+  titleEl.replaceWith(input);
+  input.focus(); input.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; done = true;
+    const t = input.value.trim();
+    if (save && t && t !== old) {
+      try { await subagentAction(sessionId, 'renameSubagent', r.id, t); } catch (e) { toast(e.message, true); }
+    }
+    renderSessions();
+    if (state.subView?.subId === r.id) { subLastLoad = 0; state.subView.key = ''; await refreshSubView(); }
+  };
+  for (const ev of ['click', 'dblclick', 'mousedown']) input.addEventListener(ev, (e) => e.stopPropagation());
+  input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') { e.preventDefault(); finish(false); } });
+  input.addEventListener('blur', () => finish(true));
+}
+
+let subTranscript = null, subTimer = 0, subLoading = false, subLastLoad = 0, mainScrollTop = 0, mainDraft = null;
+
+/**
+ * Sends the composer's text to the sub-agent in view: a working one takes it at its next step;
+ * a finished one picks its conversation back up and answers (the parent session gets a notice).
+ */
+async function submitToSub() {
+  const v = state.subView;
+  const text = el.input.value.trim();
+  if (!v || !text) return;
+  if (state.attachments.length) { toast('Attachments can’t be sent to a sub-agent. Remove them, or go back to the session.', true); return; }
+  el.input.value = ''; autosize(); updateSend();
+  state.history.unshift(text); state.history = state.history.slice(0, 100); state.historyIdx = -1;
+  try {
+    const r = await api.session.messageSubagent(v.sessionId, v.subId, text);
+    if (r?.queued) toast('Queued: it gets your message at its next step');
+  } catch (e) {
+    if (state.subView === v && !el.input.value) { el.input.value = text; autosize(); updateSend(); }
+    toast(e.message, true);
+    return;
+  }
+  if (state.subView !== v) return;
+  subLastLoad = 0;
+  if (subTranscript) subTranscript.stickToBottom = true;
+  refreshSubView();
+}
+
+async function openSubView(sessionId, subId) {
+  if (state.current?.id !== sessionId) await openSession(sessionId, { ask: false });
+  if (state.current?.id !== sessionId) return;
+  const d = await api.session.subagent(sessionId, subId).catch(() => null);
+  if (!d) { toast('That sub-agent’s transcript is no longer available.', true); return; }
+  if (state.current?.id !== sessionId) return;
+  if (!state.subView) {
+    mainScrollTop = el.scroller.scrollTop;
+    // The composer talks to the sub-agent now: put the session's draft aside until we're back.
+    mainDraft = { text: el.input.value, attachments: state.attachments };
+    el.input.value = ''; state.attachments = []; renderAttachments(); closePopup();
+  }
+  state.subView = { sessionId, subId, detail: null, key: '', label: d.label };
+  el.app.classList.add('viewing-sub');
+  el.app.classList.remove('peek-sidebar');
+  $('#sub-view').classList.remove('hidden');
+  drawSubView(d, true);
+  renderSessions();
+  autosize(); updateSend(); renderSuggestion();
+  el.input.focus();
+  clearInterval(subTimer);
+  subTimer = setInterval(() => { if (state.subView?.detail?.status === 'running') refreshSubView(); }, 1500);
+}
+
+function closeSubView({ render = true } = {}) {
+  if (!state.subView) return;
+  state.subView = null;
+  clearInterval(subTimer);
+  el.app.classList.remove('viewing-sub');
+  $('#sub-view').classList.add('hidden');
+  subTranscript?.clear();
+  // The composer is the session's again, with the draft it had.
+  closePopup();
+  el.input.value = mainDraft?.text || ''; state.attachments = mainDraft?.attachments || []; mainDraft = null;
+  renderAttachments(); autosize(); updateSend(); renderSuggestion();
+  if (!render) return;
+  if (transcript.stickToBottom) transcript.scrollToBottom(true); else el.scroller.scrollTop = mainScrollTop;
+  $('#jump-bottom').classList.toggle('hidden', transcript.stickToBottom);
+  renderSessions();
+  el.input.focus();
+}
+
+async function refreshSubView() {
+  const v = state.subView;
+  if (!v || subLoading || Date.now() - subLastLoad < 700) return;
+  subLoading = true; subLastLoad = Date.now();
+  try { const d = await api.session.subagent(v.sessionId, v.subId); if (state.subView === v && d) drawSubView(d); } catch {} finally { subLoading = false; }
+}
+
+function drawSubView(d, first = false) {
+  const v = state.subView;
+  if (!v) return;
+  v.detail = d;
+  const steps = d.steps ? ` · ${d.steps} step${d.steps === 1 ? '' : 's'}` : '';
+  fill($('#sub-bar'),
+    h('button.btn.btn-sm.btn-ghost.sub-back', { title: 'Back to the session (Esc)', on: { click: () => closeSubView() } }, icon('chevron', 'sub-back-icon'), h('span.sub-back-title', state.current?.title || 'Session')),
+    h('span.sub-sep', '/'),
+    h('span.sub-label', { title: `${d.label} — double-click to rename`, on: { dblclick: () => renameSubagent(d.sessionId, d) } }, d.label || 'Sub-agent'),
+    h(`span.sub-status.${d.status}`, d.status === 'running' ? h('span.spin') : null, `${subStatusText(d)}${steps}${d.background ? ' · background' : ''}`),
+    h('span.spacer'),
+    d.status === 'running' && d.jobId ? h('button.btn.btn-sm', { title: 'Stop this sub-agent', on: { click: () => stopSubagent(d.sessionId, d) } }, 'Stop') : null,
+    h('button.btn.btn-icon.btn-ghost.sub-more', { title: 'More', on: { click: (e) => subMenu(e.currentTarget, { id: d.sessionId }, d) } }, icon('more')));
+  const last = d.messages.at(-1);
+  v.label = d.label;
+  if (!el.input.value) renderSuggestion();
+  const key = `${d.status}|${d.messages.length}|${last ? JSON.stringify(last).length : 0}|${(d.queued || []).length}`;
+  if (!first && v.key === key) return;
+  v.key = key;
+  const scroller = $('#sub-scroll');
+  subTranscript ||= new Transcript($('#sub-transcript'), scroller, {
+    readOnly: true,
+    onRendered: (node) => linkifyFiles(node, state.current?.cwd, api),
+    onMessageAction: async (action, m) => {
+      if (action !== 'copy') return;
+      await navigator.clipboard.writeText(textOf(m.content));
+      toast('Copied to clipboard');
+    },
+  });
+  const t = subTranscript;
+  const top = scroller.scrollTop, stick = first || t.stickToBottom;
+  t.view = 'normal';
+  t.unfinished = d.status === 'running' ? 'running' : 'cancelled';
+  t.renderAll(d.messages, { keepScroll: !first });
+  if (stick) t.stickToBottom = true; else scroller.scrollTop = top;
+  const root = $('#sub-transcript');
+  if (!d.messages.length) add(root, h('div.msg.msg-notice', 'This sub-agent’s steps were not kept.'));
+  if (d.status === 'failed' && d.result) add(root, h('div.msg.msg-notice.error', d.result));
+  else if (d.status === 'cancelled') add(root, h('div.msg.msg-notice', d.ended ? 'Stopped before it finished.' : 'Operator was closed while this sub-agent was working.'));
+  else if (d.status === 'running') add(root, h('div.msg.msg-notice.sub-working', h('span.spin'), d.last || 'Working…'));
+  for (const q of d.queued || []) add(root, h('div.sub-queued', h('span.sub-queued-tag', 'Queued'), h('span.sub-queued-text', q)));
+}
+
+// Esc leaves the sub-agent view (before it can reach "stop the agent").
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !state.subView || menuIsOpen() || document.querySelector('.modal-backdrop') || state.popup || document.activeElement?.classList.contains('sub-rename')) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  closeSubView();
+}, true);
 
 // ------------------------------------------------------------------ background jobs
 const runningJobs = (s = state.current) => (s?.jobs || []).filter((j) => j.status === 'running');
-const backgroundJobs = (s = state.current) => runningJobs(s).filter((j) => !j.foreground);
 
 async function stopJobs(ids) {
   const s = state.current;
@@ -1103,58 +1492,11 @@ async function stopJobs(ids) {
 }
 
 /** Stop menu for the background line: the jobs it lists, plus "Stop all". One job stops directly. */
-function openStopMenu(anchor) {
-  const jobs = backgroundJobs();
-  if (jobs.length <= 1) { stopJobs(jobs.map((j) => j.id)); return; }
-  openMenu(anchor, {
-    title: 'Stop background work',
-    width: 320,
-    items: () => [
-      ...backgroundJobs().map((j) => ({ label: j.label, desc: `${j.kind === 'agent' ? 'Sub-agent' : 'Command'} · ${jobElapsed(j)}${j.last ? ` · ${j.last}` : ''}`, onSelect: () => stopJobs([j.id]) })),
-      { label: `Stop all ${backgroundJobs().length}`, section: ' ', onSelect: () => stopJobs(backgroundJobs().map((j) => j.id)) },
-    ],
-  });
-}
 const jobElapsed = (j) => fmtDuration((j.ended || Date.now()) - j.started);
-let bgTimer = 0;
-
-// Background tasks panel (below the message box) and the task view (/tasks).
+// Background tasks: the side panel's list and the task view (/tasks).
 const bgJobs = (s = state.current) => (s?.jobs || []).filter((j) => !j.foreground);
-const jobModel = (j) => (j.kind === 'agent' ? j.model || 'default model' : 'Command');
 const jobStatusText = (j) => ({ running: 'Running', done: 'Finished', failed: 'Failed', cancelled: 'Stopped' }[j.status] || j.status);
 function jobStatusIcon(j) { return j.status === 'running' ? h('span.spin') : h(`span.job-dot.${j.status}`, icon(j.status === 'done' ? 'check' : 'x')); }
-
-function renderBgLine() {
-  const s = state.current;
-  const jobs = bgJobs(s);
-  clearInterval(bgTimer);
-  if (!jobs.length) { el.bgLine.classList.add('hidden'); return; }
-  el.bgLine.classList.remove('hidden');
-  const running = jobs.filter((j) => j.status === 'running');
-  const open = state.bgOpen ?? false;
-  const draw = () => {
-    const finished = jobs.length - running.length;
-    const head = h('div.bgp-head', { on: { click: () => { state.bgOpen = !open; renderBgLine(); } } },
-      running.length ? h('span.spin') : h('span.job-dot.done', icon('check')),
-      h('span.bgp-title', `${jobs.length} background task${jobs.length === 1 ? '' : 's'}`),
-      h('span.bgp-sum', [running.length ? `${running.length} running` : '', finished ? `${finished} finished` : ''].filter(Boolean).join(' · ')),
-      h('span.spacer'),
-      running.length > 1 ? h('button.bgp-btn.bg-stop', { title: 'Stop background tasks', on: { click: (e) => { e.stopPropagation(); openStopMenu(e.currentTarget); } } }, 'Stop…') : null,
-      h('button.bgp-btn', { title: 'Open the task view (/tasks)', on: { click: (e) => { e.stopPropagation(); openTaskView(); } } }, 'View all'),
-      h('span.bgp-chev' + (open ? '.open' : ''), icon('chevron')));
-    const rows = open ? h('div.bgp-rows', [...jobs].reverse().map((j) => h(`div.bgp-row.${j.status}`, { title: j.detail, on: { click: () => openTaskView(j.id) } },
-      jobStatusIcon(j),
-      icon(j.kind === 'agent' ? 'bot' : 'terminal', 'job-kind'),
-      h('span.bgp-label', j.label),
-      h('span.bgp-last', j.status === 'running' ? j.last || 'Starting…' : `${jobStatusText(j)}${j.kind === 'agent' && j.steps ? ` · ${j.steps} steps` : ''}`),
-      h('span.bgp-model', jobModel(j)),
-      h('span.bgp-time', jobElapsed(j)),
-      j.status === 'running' ? h('button.bgp-btn.bg-stop', { title: `Stop ${j.label}`, on: { click: (e) => { e.stopPropagation(); stopJobs([j.id]); } } }, 'Stop') : h('span.bgp-btn-space')))) : null;
-    fill(el.bgLine, head, rows || '');
-  };
-  draw();
-  if (running.length) bgTimer = setInterval(draw, 1000);
-}
 
 /** The task view: every background task of this session, with its status, model, brief and transcript. */
 function openTaskView(focusId) {
@@ -1256,30 +1598,32 @@ function jobsSection(s) {
 }
 
 function renderStatus() {
-  renderTaskDock();
   const s = state.current;
   const r = s && state.running.get(s.id);
   // While the agent works, the in-progress task shows a spinner (task list and side panel).
   el.app.classList.toggle('agent-working', !!r);
+  // The Tasks panel offers Resume only while the agent is idle.
+  if (renderStatus.working !== !!r) { renderStatus.working = !!r; renderInspector(); }
   clearInterval(statusTimer);
   renderSuggestion();
-  if (!r) { el.status.classList.add('hidden'); statusWord = null; updateSend(); return; }
-  el.status.classList.remove('hidden');
+  if (!r) { el.status.classList.add('hidden'); updateSend(); return; }
+  // It's the last line of the conversation: keep it in view when it appears.
+  if (el.status.classList.contains('hidden')) { el.status.classList.remove('hidden'); transcript.scrollToBottom(); }
   // Build once and only update text: re-creating the spinner restarts its animation,
   // which made it stutter on every status change and timer tick.
-  if (!el.status.querySelector('.spin')) {
+  if (!el.status.querySelector('.spin-think')) {
     el.status.textContent = '';
-    add(el.status, h('span.spin'), h('span.spin-think', { 'aria-hidden': 'true' }), h('span.status-text'), h('span.muted.status-time'), h('span.spacer'), h('span.muted', h('kbd', 'esc'), ' to interrupt'));
+    add(el.status, h('span.spin-think', { 'aria-hidden': 'true' }), h('span.status-text'), h('span.muted.status-time'));
   }
   const text = el.status.querySelector('.status-text');
   const time = el.status.querySelector('.status-time');
   const setLabel = () => {
-    // Reasoning gets its own spinner (a pulsing star, like Claude Code) instead of the ring.
-    el.status.classList.toggle('reasoning', r.status === 'Reasoning…');
-    const [label, changed] = statusLabel(r.status || 'Working…');
+    const label = statusLabel(r.status || 'Thinking…');
     if (text.textContent === label) return;
+    const changed = !!text.textContent;
     text.textContent = label;
-    if (changed && text.textContent) { text.classList.remove('swap'); void text.offsetWidth; text.classList.add('swap'); }
+    text.title = label;
+    if (changed) { text.classList.remove('swap'); void text.offsetWidth; text.classList.add('swap'); }
   };
   setLabel();
   const tick = () => {
@@ -1300,7 +1644,8 @@ function renderQueue(count) {
 }
 
 function updateSend() {
-  const running = state.current && state.running.has(state.current.id);
+  // In a sub-agent's view the button only sends (its own Stop is in the bar above).
+  const running = state.current && state.running.has(state.current.id) && !state.subView;
   const hasText = el.input.value.trim() || state.attachments.length;
   el.send.className = 'send-btn' + (running && !hasText ? ' stop' : '');
   el.send.innerHTML = running && !hasText ? icons.stop : icons.send;
@@ -1338,7 +1683,11 @@ function onAgentEvent(ev) {
   if (type === 'permission:cancel') { state.waiting.delete(sessionId); renderSessions(); }
   if (type === 'jobs') {
     const n = (ev.jobs || []).filter((j) => j.status === 'running').length;
-    if (n !== (state.bgJobs.get(sessionId) || 0)) { if (n) state.bgJobs.set(sessionId, n); else state.bgJobs.delete(sessionId); renderSessions(); }
+    let redraw = false;
+    if (n !== (state.bgJobs.get(sessionId) || 0)) { if (n) state.bgJobs.set(sessionId, n); else state.bgJobs.delete(sessionId); redraw = true; }
+    if (ev.subagents) redraw = setSubagents(sessionId, ev.subagents) || redraw;
+    if (redraw) renderSessions();
+    if (state.subView?.sessionId === sessionId) refreshSubView();
   }
   if (type === 'title') { const it = state.sessions.find((x) => x.id === sessionId); if (it) it.title = ev.title; renderSessions(); }
   if (!isCurrent) return;
@@ -1388,7 +1737,7 @@ function onAgentEvent(ev) {
       s.todos = ev.todos; renderInspector();
       break;
     case 'jobs':
-      s.jobs = ev.jobs; renderInspector(); renderBgLine(); transcript.setJobs(ev.jobs); if (s === state.current) jobsListeners.forEach((fn) => fn());
+      s.jobs = ev.jobs; renderInspector(); transcript.setJobs(ev.jobs); if (s === state.current) jobsListeners.forEach((fn) => fn());
       break;
     case 'changes':
       s.changesSummary = ev.changes; renderInspector();
@@ -1451,6 +1800,7 @@ function autosize() {
 async function submit() {
   const s = state.current;
   if (!s) return;
+  if (state.subView) return submitToSub();
   const text = el.input.value.trim();
   if (!text && !state.attachments.length) return;
   if (text.startsWith('/') && !state.attachments.length) {
@@ -1459,6 +1809,9 @@ async function submit() {
   }
   const p = currentProvider();
   if (!p || !(s.model || p.defaultModel)) { toast('Select a provider and model first.', true); showSettings(); return; }
+  // Nothing runs in a folder that is gone: ask for another one first (the message stays in the box if not).
+  if (!isChat(s) && !(await ensureWorkspace(projectOf(s)))) return;
+  if (state.current !== s || el.input.value.trim() !== text) return; // moved on while the picker was open
   const atts = state.attachments;
   state.history.unshift(text);
   state.history = state.history.slice(0, 100);
@@ -1506,7 +1859,16 @@ async function runCommand(text) {
     case '/schedule':
       showScheduled(rest ? { prompt: rest } : null);
       return true;
+    case '/research':
+      if (!rest) { toast('Add a question: /research <question>', true); return true; }
+      if (state.config?.enableResearch === false) { toast('Web search and deep research are turned off in Settings → Model & behavior.', true); return true; }
+      if (!state.running.has(s.id)) state.running.set(s.id, { status: 'Thinking…', startedAt: Date.now() });
+      renderStatus();
+      try { await api.session.send(s.id, `Call the deep_research tool with this question, unchanged, and no other tool:\n\n${rest}`, { display: text.trim() }); }
+      catch (e) { state.running.delete(s.id); renderStatus(); toast(e.message, true); }
+      return true;
     case '/init':
+      if (isChat(s)) { toast('A chat has no workspace. Start a session in a project to use /init.', true); return true; }
       state.running.set(s.id, { status: 'Thinking…', startedAt: Date.now() });
       renderStatus();
       await api.session.init(s.id);
@@ -1519,7 +1881,7 @@ async function runCommand(text) {
       try { await api.session.clear(s.id); s.messages = []; s.todos = []; s.contextTokens = 0; s.changesSummary = []; renderTranscript(); renderInspector(); renderCtx(); } catch (e) { toast(e.message, true); }
       return true;
     case '/new':
-      await newSession();
+      if (isChat(s)) await newChat(); else await newSession();
       return true;
     case '/model':
       if (rest) { await selectModel(currentProvider().id, rest); toast(`Model set to ${rest}`); } else openModelMenu();
@@ -1552,14 +1914,44 @@ const CTX_SOURCES = {
   known: 'Window from known model specs', learned: 'Window learned from an API error', override: 'Window set manually', fallback: 'Window unknown — using fallback',
 };
 
+/** Click the window size to type the right one for this model; empty goes back to detecting it. */
+function editContextWindow(btn, s, win) {
+  const p = currentProvider();
+  const model = s.model || p?.defaultModel;
+  if (!p || !model) return;
+  const own = p.contextWindows?.[model];
+  const input = h('input.input.ctx-win-input', { type: 'text', inputmode: 'numeric', value: own ? String(own) : '', placeholder: String(win), 'aria-label': `Context window for ${model}` });
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    if (save) {
+      const raw = input.value.trim().toLowerCase().replace(/[,_\s]/g, '');
+      const m = raw.match(/^(\d+(?:\.\d+)?)(k|m)?$/);
+      const n = m ? Math.round(Number(m[1]) * (m[2] === 'k' ? 1024 : m[2] === 'm' ? 1048576 : 1)) : null;
+      if (raw && (!n || n < 1024)) { toast('Enter a size like 32768, 128k or 1m.', true); done = false; input.focus(); return; }
+      await api.models.setContextWindow(p.id, model, n);
+      state.config = await api.config.get();
+      toast(n ? `Context window for ${model} set to ${n.toLocaleString()} tokens.` : `Detecting the context window for ${model} again.`);
+    }
+    await refreshContextWindow({ fresh: true });
+    renderInspector();
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); finish(true); } else if (e.key === 'Escape') { e.preventDefault(); finish(false); } });
+  input.addEventListener('blur', () => finish(true));
+  btn.replaceWith(input);
+  input.focus();
+  input.select();
+}
+
 /** Look up the current model's context window. fresh: ask the provider again instead of using what's cached. */
-async function refreshContextWindow({ fresh = false } = {}) {
+async function refreshContextWindow({ fresh = false, forget = false } = {}) {
   const s = state.current;
   if (!s) return;
   const key = `${s.id}|${s.providerId}|${s.model}`;
   try {
     // A session that has run keeps its own copy in its agent; refresh that one too.
-    const r = fresh && s.messages.length ? await api.session.refreshContextWindow(s.id) : await api.models.contextWindow(s.providerId, s.model, { fresh });
+    const r = fresh && s.messages.length ? await api.session.refreshContextWindow(s.id, { forget }) : await api.models.contextWindow(s.providerId, s.model, { fresh, forget });
     if (state.current !== s || `${s.id}|${s.providerId}|${s.model}` !== key) return;
     s.contextWindow = r.contextWindow;
     s.contextSource = r.source;
@@ -2040,15 +2432,15 @@ const updatePopup = debounce(async () => {
   const pos = el.input.selectionStart;
   const before = v.slice(0, pos);
   let items = null, kind = null, range = null;
-  if (/^\/\S*$/.test(before)) {
+  if (/^\/\S*$/.test(before) && !state.subView) { // commands act on the session, not on a sub-agent
     kind = 'slash';
-    items = SLASH.filter((c) => c.name.startsWith(before)).map((c) => ({ label: c.name, desc: c.desc, insert: c.name + ' ' }));
+    items = SLASH.filter((c) => c.name.startsWith(before) && !(isChat(state.current) && CODE_ONLY_SLASH.includes(c.name))).map((c) => ({ label: c.name, desc: c.desc, insert: c.name + ' ' }));
     range = [0, pos];
   } else {
     const m = before.match(/(^|\s)@([^\s@]*)$/);
     if (m && state.current) {
       kind = 'mention';
-      const files = await api.workspace.files(state.current.cwd, m[2]).catch(() => []);
+      const files = isChat(state.current) ? [] : await api.workspace.files(state.current.cwd, m[2]).catch(() => []);
       const q = m[2].toLowerCase();
       const conns = state.connectors.filter((c) => !(state.current.connectors || []).includes(c.id) && (c.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(q)) || c.id.startsWith(q)) && q.length >= 1)
         .map((c) => ({ label: c.name, desc: c.connected ? 'Connector · add to this conversation' : 'Connector · not connected', insert: '', connector: c.id }));
@@ -2104,7 +2496,7 @@ async function showSettings(tab) {
       await refreshSessions();
       if (state.current && !state.sessions.find((x) => x.id === state.current.id) && state.current.messages.length) {
         state.current = null;
-        if (state.sessions[0]) await openSession(state.sessions[0].id); else await newSession();
+        if (state.sessions[0]) await openSession(state.sessions[0].id, { ask: false }); else await newSession({}, { ask: false });
       } else if (state.current) {
         state.current = await api.session.load(state.current.id).catch(() => state.current);
       }
@@ -2117,6 +2509,7 @@ async function showSettings(tab) {
       if (dynChanged && cfg.dynamicConversations && state.current?.messages.length && !state.running.has(state.current.id)) renderTranscript();
       state.modelsByProvider = {};
       applyTheme(cfg);
+      applyTypography(cfg);
       document.documentElement.style.setProperty('--fs', (cfg.fontSize || 14) + 'px');
       if (state.current) { renderHeader(); renderInspector(); renderCtx(); refreshContextWindow(); if (!state.current.messages.length) renderTranscript(); }
       toast('Settings saved');
@@ -2127,7 +2520,7 @@ async function showSettings(tab) {
 function showHelp() {
   const rows = [
     ['Enter', 'Send message (while running: queue it for the next step)'], ['Shift+Enter', 'New line'], ['Esc', 'Interrupt the agent / deny pending approval'],
-    ['↑ / ↓', 'Browse previous prompts (empty input)'], ['Shift+Tab', 'Cycle permission mode'], ['⌘N', 'New session'], ['⌘K', 'Command palette'],
+    ['↑ / ↓', 'Browse previous prompts (empty input)'], ['Shift+Tab', 'Cycle permission mode'], ['⌘N', 'New session'], ['⌘K', 'Search'], ['⇧⌘P', 'Command palette'],
     ['⌘B / ⌘I', 'Toggle sidebar / inspector'], ['⌘,', 'Settings'], ['@file', 'Mention a file'], ['Paste / drop', 'Attach images'],
   ];
   const back = h('div.modal-backdrop', { on: { mousedown: (e) => { if (e.target === back) back.remove(); } } },
@@ -2143,8 +2536,12 @@ function showPalette() {
   if ($('.palette')) return;
   const actions = [
     { label: 'New session', sub: '⌘N', run: () => newSession() },
+    { label: 'New chat', sub: '⇧⌘N', run: () => newChat() },
+    { label: 'Go to Chat', sub: '⌘1', run: () => switchArea('chat') },
+    { label: 'Go to Code', sub: '⌘2', run: () => switchArea('code') },
     { label: 'Open folder as project…', sub: '⌘O', run: () => pickWorkspace() },
     { label: 'Settings', sub: '⌘,', run: () => showSettings() },
+    { label: 'Search…', sub: '⌘K', run: () => showSearch() },
     { label: 'Scheduled tasks', sub: '/schedule', run: () => showScheduled() },
     ...(el.input.value.trim() ? [{ label: 'Schedule this prompt…', run: () => showScheduled({ prompt: el.input.value.trim() }) }] : []),
     { label: 'Compact conversation', run: () => runCommand('/compact') },
@@ -2156,10 +2553,11 @@ function showPalette() {
     { label: 'Export conversation', run: () => runCommand('/export') },
     { label: 'Toggle sidebar', sub: '⌘B', run: () => toggle('sidebar') },
     { label: 'Toggle inspector', sub: '⌘I', run: () => toggle('inspector') },
-    ...MODES.map((m) => ({ label: `Mode: ${m.label}`, sub: m.hint, run: () => setMode(m.id) })),
+    { label: 'Toggle browser', sub: '⌘⇧B', run: () => browserPane?.toggle() },
+    ...(isChat(state.current) ? [] : MODES.map((m) => ({ label: `Mode: ${m.label}`, sub: m.hint, run: () => setMode(m.id) }))),
     ...state.config.providers.flatMap((p) => (state.modelsByProvider[p.id] || []).map((m) => ({ label: `Model: ${m}`, sub: p.name, run: () => selectModel(p.id, m) }))),
     ...EFFORTS.map((e) => ({ label: `Thinking: ${e.label}`, sub: e.desc, run: () => setEffort(e.id) })),
-    ...state.sessions.map((s) => ({ label: s.title, sub: basename(s.cwd), run: () => openSession(s.id) })),
+    ...state.sessions.map((s) => ({ label: s.title, sub: isChat(s) ? 'Chat' : `Code · ${projectOf(s)?.name || basename(s.cwd)}`, run: () => openSession(s.id) })),
     ...(state.projects || []).map((p) => ({ label: `New session in ${p.name}`, sub: p.cwd, run: () => newSession({ projectId: p.id }) })),
     { label: 'New project…', run: () => addProject() },
   ];
@@ -2195,7 +2593,7 @@ async function pickWorkspace() {
   const p = await api.projects.create({});
   if (!p) return;
   await refreshSessions();
-  if (state.current && !state.current.messages.length) await moveSession(state.current.id, p.id);
+  if (state.current && !state.current.messages.length && !isChat(state.current)) await moveSession(state.current.id, p.id);
   else await newSession({ projectId: p.id });
 }
 
@@ -2214,21 +2612,104 @@ function workspaceMenu() {
   });
 }
 
+let browserPane = null;
+
 function toggle(which) {
+  // No room for it beside the conversation: it opens over it instead, and that isn't a saved preference.
+  if (el.app.classList.contains(`narrow-${which}`)) { el.app.classList.toggle(`peek-${which}`); return; }
   const cls = which === 'sidebar' ? 'no-sidebar' : 'no-inspector';
   el.app.classList.toggle(cls);
   api.config.update({ [which === 'sidebar' ? 'hideSidebar' : 'hideInspector']: el.app.classList.contains(cls) }).catch(() => {});
+  updateLayout();
+}
+
+const MAIN_MIN = 420; // px the conversation keeps; a side panel that would leave less stops taking space
+const BROWSER_MAIN_MIN = 480, BROWSER_MIN = 320; // with the browser open: the widths styles.css keeps for the conversation and the pane
+/**
+ * In a narrow window the side panels would crush the conversation and the composer. A panel that
+ * doesn't fit (`narrow-…`) is taken out of the row; its toggle then shows it over the conversation
+ * (`peek-…`) until something outside it is clicked. The inspector gives way first, then the sidebar.
+ * The open browser pane counts too: it shrinks to its minimum before a side panel has to go.
+ */
+function updateLayout() {
+  const css = getComputedStyle(document.documentElement);
+  const px = (name, d) => parseFloat(css.getPropertyValue(name)) || d;
+  const w = el.app.clientWidth, c = el.app.classList;
+  const side = px('--sidebar-w', 260);
+  const need = c.contains('show-browser') ? BROWSER_MAIN_MIN + BROWSER_MIN : MAIN_MIN;
+  const narrowSide = w - side < need;
+  const narrowInsp = w - (c.contains('no-sidebar') || narrowSide ? 0 : side) - px('--inspector-w', 300) < need;
+  c.toggle('narrow-sidebar', narrowSide);
+  c.toggle('narrow-inspector', narrowInsp);
+  if (!narrowSide) c.remove('peek-sidebar');
+  if (!narrowInsp) c.remove('peek-inspector');
+  browserPane?.refresh(); // the page follows the pane to its new place
 }
 
 /** The scheduled tasks list, or the editor prefilled with `draft` ({ prompt, name, schedule }). */
-function showScheduled(draft) {
+function showScheduled(draft, { editId } = {}) {
   openScheduled({
-    api, toast, draft,
+    api, toast, draft, editId,
     getConfig: () => state.config,
     getProjects: () => state.projects || [],
     projectId: projectOf(state.current)?.id,
     openSession: (id) => openSession(id).catch((e) => toast(e.message, true)),
     modes: MODES, efforts: EFFORTS,
+  });
+}
+
+/** The search window (⌘K, or Search in the sidebar). */
+function showSearch() {
+  if (menuIsOpen()) closeMenu();
+  const mod = state.info?.platform === 'darwin' ? '⌘' : 'Ctrl+';
+  openSearch({
+    api, toast, mod, area: state.areas.area,
+    sessions: () => state.sessions,
+    projects: () => state.projects || [],
+    projectName: (s) => projectOf(s)?.name || '',
+    activity: (id) => { const a = sessionActivity(id); return a === 'waiting' || a === 'running' ? a : null; },
+    openSession: (id) => openSession(id),
+    openProject: async (p) => {
+      // The project's latest session, or a new one there.
+      if (p.collapsed) await toggleProject(p);
+      const latest = state.sessions.filter((s) => !isChat(s) && projectOf(s)?.id === p.id).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+      if (latest) await openSession(latest.id); else await newSession({ projectId: p.id });
+      el.sessionList.querySelector(`.project-head[data-project-id="${CSS.escape(p.id)}"]`)?.scrollIntoView({ block: 'nearest' });
+    },
+    openTask: (t) => showScheduled(null, { editId: t.id }),
+    compose: async (kind, text, projectId) => {
+      if (kind === 'chat') await newChat(); else await newSession(projectId ? { projectId } : {});
+      if (!text) return;
+      el.input.value = text; autosize(); updateSend();
+      await submit();
+    },
+    rename: async (kind, id, title) => {
+      if (kind === 'project') { await api.projects.update(id, { name: title }); await refreshSessions(); if (state.current) renderHeader(); }
+      else await setSessionTitle(id, title);
+    },
+    rowMenu: (anchor, kind, item, { open, rename, close, onClose }) => {
+      if (kind === 'chat' || kind === 'session') return sessionMenu(anchor, state.sessions.find((x) => x.id === item.id) || item, { open, rename, onClose });
+      if (kind === 'project') return projectMenu(anchor, item, state.sessions.filter((s) => !isChat(s) && projectOf(s)?.id === item.id).length, { open, rename, close, onClose });
+      if (kind === 'task') {
+        const act = (fn) => async () => { try { await fn(); } catch (err) { toast(err.message, true); } };
+        return openMenu(anchor, {
+          alignLeft: true, width: 220, onClose,
+          items: () => [
+            { label: 'Edit task…', meta: '↵', onSelect: open },
+            { label: 'Run now', onSelect: act(() => api.scheduled.run(item.id)) },
+            { label: item.enabled === false ? 'Turn on' : 'Turn off', onSelect: act(() => api.scheduled.update(item.id, { enabled: item.enabled === false })) },
+            { section: ' ', label: 'Delete task', onSelect: act(async () => { if (confirm(`Delete the scheduled task “${item.name}”?`)) await api.scheduled.delete(item.id); }) },
+          ],
+        });
+      }
+    },
+    actions: [
+      { label: 'New session', icon: 'compose', kbd: `${mod}N`, tabs: ['all', 'sessions', 'projects'], run: () => newSession() },
+      { label: 'New chat', icon: 'chat', kbd: `⇧${mod}N`, tabs: ['all', 'chats'], run: () => newChat() },
+      { label: 'New scheduled task', icon: 'clock', tabs: ['all', 'scheduled'], run: () => showScheduled({}) },
+      { label: 'New project…', icon: 'folder', tabs: ['all', 'projects'], run: () => addProject() },
+      { label: 'Open settings', icon: 'gear', kbd: `${mod},`, tabs: ['all'], run: () => showSettings() },
+    ],
   });
 }
 
@@ -2247,25 +2728,40 @@ function onFileLink(e) {
 function onMenu(name) {
   ({
     'new-session': () => newSession(),
+    'new-chat': () => newChat(),
+    'area-chat': () => switchArea('chat'),
+    'area-code': () => switchArea('code'),
     'open-workspace': () => pickWorkspace(),
     settings: () => showSettings(),
     'toggle-sidebar': () => toggle('sidebar'),
     'toggle-inspector': () => toggle('inspector'),
+    'toggle-browser': () => browserPane?.toggle(),
     palette: () => showPalette(),
+    search: () => showSearch(),
   })[name]?.();
 }
 
 // ------------------------------------------------------------------ bindings
 function bindUi() {
   $('#new-session').addEventListener('click', () => newSession());
+  $('#new-chat').addEventListener('click', () => newChat());
+  for (const b of $('#area-tabs').children) b.addEventListener('click', () => switchArea(b.dataset.area).catch((e) => toast(e.message, true)));
+  $('#area-tabs').addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const to = state.areas.area === 'chat' ? 'code' : 'chat';
+    switchArea(to).catch(() => {});
+    $(`#area-tabs [data-area="${to}"]`).focus();
+  });
   $('#open-settings').addEventListener('click', () => showSettings());
   $('#open-scheduled').addEventListener('click', () => showScheduled());
+  $('#open-search').addEventListener('click', () => showSearch());
   document.addEventListener('click', onFileLink, true);
   $('#toggle-sidebar').addEventListener('click', () => toggle('sidebar'));
   $('#toggle-inspector').addEventListener('click', () => toggle('inspector'));
+  $('#toggle-browser').addEventListener('click', () => browserPane?.toggle());
   el.viewBtn.addEventListener('click', openViewMenu);
   $('#jump-bottom').addEventListener('click', () => transcript.scrollToBottom(true));
-  el.search.addEventListener('input', debounce(renderSessions, 80));
   el.workspace.addEventListener('click', () => workspaceMenu());
   el.ctx.addEventListener('click', () => showContext(el.ctx));
   el.modelBtn.addEventListener('click', () => openModelMenu());
@@ -2281,7 +2777,7 @@ function bindUi() {
     if (el.title.contentEditable !== 'true') return;
     el.title.contentEditable = 'false';
     const t = el.title.textContent.trim();
-    if (!t || t === state.current.title) { el.title.textContent = state.current.title || 'New session'; return; }
+    if (!t || t === state.current.title) { el.title.textContent = state.current.title || (isChat(state.current) ? 'New chat' : 'New session'); return; }
     await setSessionTitle(state.current.id, t);
   };
   el.title.addEventListener('blur', commitTitle);
@@ -2355,7 +2851,8 @@ function bindUi() {
       const perm = transcript.firstPermission();
       if (perm && perm.kind !== 'send') { perm.respond('allow'); e.preventDefault(); e.stopImmediatePropagation(); }
     }
-    if (mod && e.key === 'k') { e.preventDefault(); showPalette(); }
+    if (mod && !e.shiftKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); showSearch(); }
+    if (mod && e.shiftKey && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); showPalette(); }
     if (mod && e.key === 'l') { e.preventDefault(); el.input.focus(); }
     if (!mod && !e.altKey && e.key.length === 1 && document.activeElement === document.body) el.input.focus();
   }, true);
@@ -2378,9 +2875,23 @@ function bindUi() {
   };
   resizer('#sidebar-resizer', '--sidebar-w', 'sidebarWidth', 1);
   resizer('#inspector-resizer', '--inspector-w', 'inspectorWidth', -1);
+  // The browser pane: wider range than the side panels, keeping room for the chat.
+  const br = $('#browser-resizer');
+  br.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    br.classList.add('active');
+    document.documentElement.classList.add('resizing-browser');
+    const startX = e.clientX, startW = $('#browser-pane').getBoundingClientRect().width;
+    let w = startW;
+    const move = (ev) => { w = Math.max(320, Math.min(window.innerWidth - 500, startW - (ev.clientX - startX))); document.documentElement.style.setProperty('--browser-w', w + 'px'); browserPane?.refresh(); };
+    const up = () => { br.classList.remove('active'); document.documentElement.classList.remove('resizing-browser'); window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); api.config.update({ browserWidth: Math.round(w) }).catch(() => {}); };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  });
 }
 
 function cycleMode() {
+  if (isChat(state.current)) return;
   const i = MODES.findIndex((m) => m.id === state.current.mode);
   setMode(MODES[(i + 1) % MODES.length].id);
 }

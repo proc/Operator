@@ -2,9 +2,9 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, nativeTheme, Menu, systemPreferences, protocol, Notification, powerMonitor, powerSaveBlocker, session: electronSession } = require('electron');
 const path = require('path');
 
-// Rendered from icon.svg by scripts/build-icon.js. The packaged app uses its bundle icon (icon.icns);
-// this file is only for running from source and for Windows/Linux windows.
-const APP_ICON = path.join(__dirname, '..', '..', 'assets', 'icon.png');
+// Built from operator-logo.svg by scripts/build-icon.js. The packaged app uses its bundle icon (icon.icns,
+// icon.ico); this file, which ships inside the app, is for Windows/Linux windows and running from source.
+const APP_ICON = path.join(__dirname, '..', 'renderer', 'icon.png');
 const fs = require('fs');
 const { execFileSync } = require('child_process');
 const { Agent } = require('./agent');
@@ -16,10 +16,12 @@ const { WhisperEngine } = require('./whisper');
 protocol.registerSchemesAsPrivileged([{ scheme: VOSK_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]);
 const { ConfigStore, SessionStore } = require('./store');
 const { unifiedDiff } = require('./diff');
-const { Projects, DEFAULT_ID: DEFAULT_PROJECT } = require('./projects');
+const { Projects, DEFAULT_ID: DEFAULT_PROJECT, folderExists, missingFolderMessage, nearestExisting } = require('./projects');
+const { isChat, chatDir } = require('./chat');
 const { MCPManager } = require('./mcp');
 const { listModels, transcribe } = require('./llm');
 const attachments = require('./attachments');
+const subagents = require('./subagents');
 const models = require('./models');
 const { Storage, clearPendingGpuCache } = require('./storage');
 const { INIT_PROMPT } = require('./prompt');
@@ -27,7 +29,11 @@ const { WebServer } = require('./webserver');
 const files = require('./files');
 const { Tailscale } = require('./tailscale');
 const { Scheduler, nextRun, normalizeSchedule, describe: describeSchedule } = require('./scheduler');
+const { search, SearchIndex } = require('./search');
 const { makeScheduledTools } = require('./tools/scheduled');
+const { BrowserController } = require('./browser');
+const { makeBrowserTools, BROWSER_PROMPT } = require('./tools/browser');
+const { normalizeUrl } = require('./browser-core');
 
 // GUI apps on macOS/Linux don't inherit the login shell PATH; recover it so
 // tools like rg, git, node, python resolve as they do in a terminal.
@@ -68,6 +74,9 @@ let win;
 let permSeq = 0;
 let web; // web access server (browsers signed in with the web password)
 let scheduler; // scheduled tasks
+let searchIndex; // session text for the search window (search.js)
+let browser; // the built-in browser pane
+let browserTools;
 const runErrors = new Map(); // sessionId -> last error message of the current run
 const handlers = new Map(); // IPC channel -> handler, shared with web access
 
@@ -78,6 +87,7 @@ function send(channel, payload) {
 
 /** Sessions work in their project's folder; keep `cwd` in step when the project's folder changes. */
 function syncProject(s) {
+  if (isChat(s)) { s.cwd = chatDir(userData); s.mode = 'default'; return s; } // a chat belongs to no project and has no approval modes
   const p = projects.forSession(s);
   if (s.projectId && s.projectId !== p.id) delete s.projectId; // its project was removed: now in Default
   if (p && s.cwd !== p.cwd) {
@@ -88,6 +98,29 @@ function syncProject(s) {
   return s;
 }
 async function loadSession(id) { return syncProject(await sessions.load(id)); }
+/** Nothing runs in a folder that is gone: the app asks for another one first, a scheduled run fails with this. */
+function assertFolder(s) {
+  if (!isChat(s) && !folderExists(s.cwd)) throw new Error(missingFolderMessage(s.cwd, projects.forSession(s)?.name));
+}
+
+/** Remember a limit the server enforced, so the next start doesn't trust the advertised size again. */
+function saveLearnedContext(providerId, model, n) {
+  const providers = config.get().providers.map((p) => (p.id === providerId ? { ...p, learnedContextWindows: { ...(p.learnedContextWindows || {}), [model]: n } } : p));
+  config.update({ providers });
+}
+/** Drop a learned limit: the user asked to check again, or a larger request went through. */
+function forgetLearnedContext(providerId, model) {
+  const p = config.get().providers.find((x) => x.id === providerId);
+  if (p?.learnedContextWindows && model in p.learnedContextWindows) {
+    config.update({ providers: config.get().providers.map((x) => {
+      if (x.id !== providerId) return x;
+      const learnedContextWindows = { ...x.learnedContextWindows };
+      delete learnedContextWindows[model];
+      return { ...x, learnedContextWindows };
+    }) });
+  }
+  models.clearCache(providerId);
+}
 
 function getAgent(session) {
   let a = agents.get(session.id);
@@ -95,9 +128,12 @@ function getAgent(session) {
   a = new Agent({
     session,
     getConfig: () => config.get(),
+    // Remember a limit the server enforced, so the next start doesn't trust the advertised size again.
+    onLearnedContext: (providerId, model, n) => (n ? saveLearnedContext(providerId, model, n) : forgetLearnedContext(providerId, model)),
     mcp,
     connectors,
     scheduled: { tools: (s) => (scheduler ? makeScheduledTools({ scheduler, projects, getConfig: () => config.get(), session: s }) : []) },
+    browser: { tools: () => (browser ? (browserTools ||= makeBrowserTools(browser)) : []), prompt: BROWSER_PROMPT },
     persist: () => sessions.save(session),
     emit: (type, payload) => { send('agent:event', { sessionId: session.id, type, ...payload }); onScheduledEvent(session.id, type, payload); },
     requestPermission: (req) =>
@@ -210,6 +246,9 @@ function createWindow() {
         await new Promise((r) => setTimeout(r, 300));
         const img = await win.webContents.capturePage();
         fs.writeFileSync(process.env.OPERATOR_SCREENSHOT, img.toPNG());
+        // The browser pane's page is a separate view: save it next to the window's capture.
+        const bt = browser?.tabs.get(browser.active);
+        if (bt && browser.visible) fs.writeFileSync(process.env.OPERATOR_SCREENSHOT.replace(/\.png$/, '') + '.browser.png', (await bt.wc.capturePage()).toPNG());
         app.quit();
       }, Number(process.env.OPERATOR_SCREENSHOT_DELAY || 1500));
     });
@@ -223,6 +262,7 @@ function buildMenu() {
     ...(isMac ? [{ role: 'appMenu', submenu: [{ role: 'about' }, { type: 'separator' }, { label: 'Settings…', accelerator: 'Cmd+,', click: cmd('settings') }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] }] : []),
     { label: 'File', submenu: [
       { label: 'New Session', accelerator: 'CmdOrCtrl+N', click: cmd('new-session') },
+      { label: 'New Chat', accelerator: 'CmdOrCtrl+Shift+N', click: cmd('new-chat') },
       { label: 'New Project…', accelerator: 'CmdOrCtrl+O', click: cmd('open-workspace') },
       { type: 'separator' },
       ...(isMac ? [] : [{ label: 'Settings', accelerator: 'Ctrl+,', click: cmd('settings') }]),
@@ -230,9 +270,14 @@ function buildMenu() {
     ] },
     { role: 'editMenu' },
     { label: 'View', submenu: [
+      { label: 'Chat', accelerator: 'CmdOrCtrl+1', click: cmd('area-chat') },
+      { label: 'Code', accelerator: 'CmdOrCtrl+2', click: cmd('area-code') },
+      { label: 'Search…', accelerator: 'CmdOrCtrl+K', click: cmd('search') },
+      { type: 'separator' },
       { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+B', click: cmd('toggle-sidebar') },
       { label: 'Toggle Inspector', accelerator: 'CmdOrCtrl+I', click: cmd('toggle-inspector') },
-      { label: 'Command Palette', accelerator: 'CmdOrCtrl+K', click: cmd('palette') },
+      { label: 'Toggle Browser', accelerator: 'CmdOrCtrl+Shift+B', click: cmd('toggle-browser') },
+      { label: 'Command Palette', accelerator: 'CmdOrCtrl+Shift+P', click: cmd('palette') },
       { type: 'separator' },
       { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
       { type: 'separator' }, { role: 'togglefullscreen' }, { role: 'toggleDevTools' }, { role: 'reload' },
@@ -251,9 +296,13 @@ async function runScheduledTask(task, trigger) {
   if (!s) {
     const project = task.projectId && projects.get(task.projectId);
     if (task.projectId && !project) throw new Error('Its project was removed. Pick another folder for the task.');
+    // A run never opens a folder picker: with its folder gone it fails, and says why.
+    const target = project || projects.default();
+    if (projects.isMissing(target)) throw new Error(missingFolderMessage(target.cwd, target.name));
     s = handlers.get('session:create')({ projectId: project?.id });
     s.title = task.name; s._titled = true; s._userTitle = true;
   }
+  assertFolder(s);
   if (agents.get(s.id)?.running) throw new Error('Its session is busy with another run');
   const cfg = config.get();
   if (task.providerId && cfg.providers.some((p) => p.id === task.providerId)) s.providerId = task.providerId;
@@ -320,10 +369,66 @@ function registerIpc() {
   handle('web:signOutAll', () => web.signOutAll());
   handle('web:tailscale', () => web.tailscaleStatus());
   handle('web:setTailscale', (mode) => web.setTailscale(mode));
+  // The built-in browser pane
+  handle('browser:state', () => browser.state());
+  handle('browser:setRect', (rect) => { browser.setRect(rect, win && !win.isDestroyed() ? win.webContents.getZoomFactor() : 1); return true; });
+  handle('browser:setVisible', (v) => { browser.setVisible(v); return true; });
+  handle('browser:setOccluded', (v) => { browser.setOccluded(v); return true; });
+  handle('browser:navigate', async (input, tabId) => {
+    let q = String(input || '').trim();
+    // Words, not an address: search for them.
+    if (!/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(q) && (/\s/.test(q) || !/[.:]/.test(q)) && !/^localhost\b/i.test(q)) q = 'https://duckduckgo.com/?q=' + encodeURIComponent(q);
+    const url = normalizeUrl(q);
+    if (url instanceof Error) throw url;
+    const tab = await browser.tab(tabId);
+    browser.load(tab, url).catch(() => {});
+    return browser.state();
+  });
+  handle('browser:history', async (dir) => {
+    const t = browser.tabs.get(browser.active);
+    if (!t) return browser.state();
+    const h = t.wc.navigationHistory;
+    if (dir === 'back' && h.canGoBack()) h.goBack();
+    else if (dir === 'forward' && h.canGoForward()) h.goForward();
+    else if (dir === 'reload') t.wc.reload();
+    else if (dir === 'stop') t.wc.stop();
+    return browser.state();
+  });
+  handle('browser:newTab', async (url) => { const t = await browser.newTab(); browser.select(t.id); if (url) browser.load(t, url).catch(() => {}); return browser.state(); });
+  handle('browser:select', (id) => { browser.select(id); return browser.state(); });
+  handle('browser:close', (id) => { browser.closeTab(id); return browser.state(); });
+  handle('browser:devtools', () => { browser.tabs.get(browser.active)?.wc.openDevTools({ mode: 'detach' }); return true; });
+  handle('browser:snapshot', () => browser.snapshot());
+  // Sign-ins copied from the user's own browser (see cookie-import.js). Only from the app itself.
+  handle('browser:importSources', () => require('./cookie-import').listSources().map(({ id, name, profile, blocked }) => ({ id, name, profile, blocked: !!blocked })));
+  handle('browser:importCookies', async (sourceId, domain) => {
+    const ci = require('./cookie-import');
+    const src = ci.listSources().find((x) => x.id === sourceId);
+    if (!src) throw new Error('That browser profile is no longer there.');
+    const r = await ci.importInto(browser.session(), src, domain);
+    // Reload the page if it's on the imported site, so it picks up the sign-in.
+    const t = browser.tabs.get(browser.active);
+    try { if (t && r.imported && (new URL(t.wc.getURL()).hostname === r.domain || new URL(t.wc.getURL()).hostname.endsWith('.' + r.domain))) t.wc.reload(); } catch {}
+    return { ...r, source: `${src.name}${src.profile ? ` (${src.profile})` : ''}` };
+  });
+  handle('browser:clearData', async () => {
+    const ses = browser.session();
+    await ses.clearStorageData();
+    await ses.clearCache();
+    for (const t of browser.tabs.values()) if (!t.wc.isDestroyed() && /^https?:/.test(t.wc.getURL())) t.wc.reload();
+    return true;
+  });
+  handle('browser:clickAt', (fx, fy) => browser.clickAt(fx, fy));
   handle('config:get', () => config.public());
   handle('config:update', async (patch) => {
     // Projects change only through project:* (Settings saves a whole, possibly stale, config).
-    if (patch) { delete patch.projects; delete patch.lastProjectId; }
+    if (patch) { delete patch.projects; delete patch.lastProjectId; delete patch.lastModel; }
+    // Per-model sizes are set from the Context section and learned at run time, never in Settings.
+    if (patch?.providers) patch.providers = patch.providers.map((p) => { const cur = config.get().providers.find((x) => x.id === p.id); return cur ? { ...p, contextWindows: cur.contextWindows, learnedContextWindows: cur.learnedContextWindows } : p; });
+    // Choosing a default provider or model in Settings wins over the last model picked in a session.
+    const old = config.get();
+    const defaultOf = (c) => { const p = c.providers?.find((x) => x.id === c.activeProviderId) || c.providers?.[0]; return `${p?.id}\n${p?.defaultModel}`; };
+    if (patch && (patch.activeProviderId || patch.providers) && defaultOf({ ...old, ...patch }) !== defaultOf(old)) patch.lastModel = null;
     const before = JSON.stringify(config.get().mcpServers || {});
     const r = config.update(patch);
     if (patch.providers) models.clearCache();
@@ -342,9 +447,26 @@ function registerIpc() {
     setTimeout(() => ac.abort(), 15000);
     return listModels(p, ac.signal);
   });
+  // The context window for one model, set by hand (null goes back to detecting it).
+  handle('models:setContextWindow', (providerId, model, n) => {
+    const cfg = config.get();
+    const providers = cfg.providers.map((p) => {
+      if (p.id !== providerId) return p;
+      const contextWindows = { ...(p.contextWindows || {}) };
+      if (Number(n) > 0) contextWindows[model] = Math.round(Number(n)); else delete contextWindows[model];
+      // Clearing the field means "detect it again from scratch", learned limit included.
+      const learnedContextWindows = { ...(p.learnedContextWindows || {}) };
+      delete learnedContextWindows[model];
+      return { ...p, contextWindows, learnedContextWindows };
+    });
+    config.update({ providers });
+    models.clearCache(providerId);
+    return true;
+  });
   handle('models:contextWindow', async (providerId, model, opts = {}) => {
     const cfg = config.get();
-    const p = cfg.providers.find((x) => x.id === providerId) || cfg.providers.find((x) => x.id === cfg.activeProviderId);
+    let p = cfg.providers.find((x) => x.id === providerId) || cfg.providers.find((x) => x.id === cfg.activeProviderId);
+    if (opts.forget && p) { forgetLearnedContext(p.id, model || p.defaultModel); p = config.get().providers.find((x) => x.id === p.id); }
     const r = await models.resolveContextWindow(p, model || p?.defaultModel, { fresh: !!opts.fresh });
     return { contextWindow: r.contextWindow || Number(cfg.contextWindow || 128000), source: r.contextWindow ? r.source : 'fallback' };
   });
@@ -423,12 +545,19 @@ function registerIpc() {
   handle('sessions:list', async () => {
     const waiting = new Set([...pendingPermissions.values()].map((v) => v.sessionId));
     return (await sessions.list()).map((x) => {
+      if (isChat(x)) { const a = agents.get(x.id); return { ...x, projectId: undefined, running: !!a?.running, waiting: waiting.has(x.id), bgJobs: 0 }; }
       const p = projects.forSession(x);
       const a = agents.get(x.id);
-      return { ...x, projectId: p.id, cwd: p.cwd, running: !!a?.running, waiting: waiting.has(x.id), bgJobs: a ? a.jobs.list().filter((j) => j.status === 'running').length : 0 };
+      return { ...x, projectId: p.id, cwd: p.cwd, running: !!a?.running, waiting: waiting.has(x.id), bgJobs: a ? a.jobs.list().filter((j) => j.status === 'running').length : 0, subagents: a ? a.subagentList() : x.subagents };
     });
   });
   handle('projects:list', () => projects.list());
+  // The search window: titles and message text of chats and sessions, projects and scheduled tasks.
+  handle('search:query', async (query, opts = {}) => {
+    searchIndex ||= new SearchIndex(sessions);
+    const docs = (await searchIndex.all()).map((d) => (isChat(d) ? d : { ...d, projectId: projects.forSession(d).id }));
+    return search({ docs, projects: projects.list(), tasks: scheduler.list() }, query, opts);
+  });
   handle('project:create', async ({ name, cwd } = {}) => {
     if (!cwd) {
       const r = await dialog.showOpenDialog(win, { title: 'New project', message: 'Choose the project’s workspace folder', buttonLabel: 'Create Project', properties: ['openDirectory', 'createDirectory'] });
@@ -440,13 +569,24 @@ function registerIpc() {
     return projects.create({ name, cwd });
   });
   handle('project:update', (id, patch) => {
-    const p = projects.update(id, patch || {});
-    if (patch?.cwd) for (const s of sessions.cache.values()) if (projects.forSession(s).id === id) syncProject(s);
+    patch = { ...(patch || {}) };
+    // A new folder has to exist; the rest of the patch is applied as before.
+    if (patch.cwd) { projects.relocate(id, patch.cwd); delete patch.cwd; patch.moved = true; }
+    const p = projects.update(id, patch);
+    if (patch.moved) for (const s of sessions.cache.values()) if (projects.forSession(s).id === id) syncProject(s);
     return p;
   });
   handle('project:pickFolder', async (id) => {
     const cur = projects.get(id);
-    const r = await dialog.showOpenDialog(win, { title: 'Change workspace folder', defaultPath: cur?.cwd, buttonLabel: 'Use Folder', properties: ['openDirectory', 'createDirectory'] });
+    // Its folder is gone: say so in the picker (macOS shows the message, Windows and Linux the title).
+    const gone = projects.isMissing(cur);
+    // Headless checks can't drive the system picker: they name the folder (or 'cancel') instead.
+    if (process.env.OPERATOR_SCREENSHOT && process.env.OPERATOR_PICK_FOLDER) return process.env.OPERATOR_PICK_FOLDER === 'cancel' ? null : process.env.OPERATOR_PICK_FOLDER;
+    const r = await dialog.showOpenDialog(win, {
+      title: gone ? `“${cur.name}”: its folder no longer exists. Choose a different workspace folder` : 'Change workspace folder',
+      ...(gone ? { message: `The folder for “${cur.name}” no longer exists (${cur.cwd}). Choose a different workspace folder.` } : {}),
+      defaultPath: cur ? nearestExisting(cur.cwd) : undefined, buttonLabel: 'Use Folder', properties: ['openDirectory', 'createDirectory'],
+    });
     if (r.canceled || !r.filePaths[0]) return null;
     return r.filePaths[0];
   });
@@ -457,6 +597,7 @@ function registerIpc() {
   });
   handle('session:move', async (id, projectId) => {
     const s = await loadSession(id);
+    if (isChat(s)) throw new Error('A chat can’t be moved into a project.');
     const p = projects.get(projectId) || projects.default();
     if (p.id === DEFAULT_PROJECT) delete s.projectId; else s.projectId = p.id;
     syncProject(s);
@@ -484,12 +625,20 @@ function registerIpc() {
     for (let i = 0; i < 3; i++) { const n = nextRun(s, after); if (!n) break; next.push(n.toISOString()); after = n; }
     return { describe: describeSchedule(s), next };
   });
-  function createSession({ cwd, projectId } = {}) {
+  function createSession({ cwd, projectId, kind } = {}) {
     const cfg = config.get();
-    const p = cfg.providers.find((x) => x.id === cfg.activeProviderId) || cfg.providers[0];
+    // New sessions start on the model last picked in a session, if its provider is still set up.
+    const last = cfg.lastModel?.model && cfg.providers.find((x) => x.id === cfg.lastModel.providerId);
+    const p = last || cfg.providers.find((x) => x.id === cfg.activeProviderId) || cfg.providers[0];
+    if (kind === 'chat') {
+      const s = sessions.create({ kind, cwd: chatDir(userData), providerId: p?.id, model: last ? cfg.lastModel.model : p?.defaultModel, mode: 'default' });
+      s.reasoningEffort = cfg.reasoningEffort || 'default';
+      s.view = cfg.transcriptView || 'normal';
+      return s;
+    }
     // A folder (Open Workspace…) means that folder's project, created if needed.
     const project = cwd ? projects.forCwd(cwd) : (projectId && projects.get(projectId)) || projects.default();
-    const s = sessions.create({ cwd: project.cwd, providerId: p?.id, model: p?.defaultModel, mode: cfg.defaultMode });
+    const s = sessions.create({ cwd: project.cwd, providerId: p?.id, model: last ? cfg.lastModel.model : p?.defaultModel, mode: cfg.defaultMode });
     if (project.id !== DEFAULT_PROJECT) s.projectId = project.id;
     s.reasoningEffort = cfg.reasoningEffort || 'default';
     s.view = cfg.transcriptView || 'normal';
@@ -499,15 +648,16 @@ function registerIpc() {
   handle('session:load', async (id) => {
     const s = await loadSession(id);
     const a = agents.get(id);
-    return { ...s, archived: undefined, running: !!a?.running, queued: a?.queue.length || 0, jobs: a ? a.jobs.list() : [], contextWindow: a?.ctxWindow ? a.contextWindow() : s.contextWindow, contextSource: a?.ctxSource || s.contextSource, changesSummary: Object.entries(s.changes || {}).map(([path, c]) => ({ path, added: c.added, removed: c.removed, created: c.original === null, revertible: c.original !== undefined })), pendingPermissions: [...pendingPermissions.entries()].filter(([, v]) => v.sessionId === id).map(([requestId, v]) => { const { signal, ...rest } = v.req; return { requestId, ...rest }; }) };
+    return { ...subagents.stripTranscripts(s, a?.liveSubs), archived: undefined, running: !!a?.running, queued: a?.queue.length || 0, jobs: a ? a.jobs.list() : [], contextWindow: a?.ctxWindow ? a.contextWindow() : s.contextWindow, contextSource: a?.ctxSource || s.contextSource, changesSummary: Object.entries(s.changes || {}).map(([path, c]) => ({ path, added: c.added, removed: c.removed, created: c.original === null, revertible: c.original !== undefined })), pendingPermissions: [...pendingPermissions.entries()].filter(([, v]) => v.sessionId === id).map(([requestId, v]) => { const { signal, ...rest } = v.req; return { requestId, ...rest }; }) };
   });
   handle('session:update', async (id, patch) => {
     const s = await loadSession(id);
     const allowed = ['title', 'model', 'providerId', 'mode', 'pinned', 'reasoningEffort', 'view', 'connectors'];
-    for (const k of allowed) if (k in patch) s[k] = patch[k];
+    for (const k of allowed) if (k in patch && !(k === 'mode' && isChat(s))) s[k] = patch[k];
     if ('title' in patch) { s._titled = true; s._userTitle = true; }
     // A different model has a different context window: look it up again now, not at the next run.
     if ('model' in patch || 'providerId' in patch) agents.get(id)?.resolveContextWindow({ fresh: true }).catch(() => {}); // a name the user chose is never replaced by an auto-title
+    if (('model' in patch || 'providerId' in patch) && s.model && s.providerId) config.update({ lastModel: { providerId: s.providerId, model: s.model } });
     sessions.save(s);
     return true;
   });
@@ -519,6 +669,7 @@ function registerIpc() {
   });
   handle('session:send', async (id, content, opts = {}) => {
     const s = await loadSession(id);
+    assertFolder(s);
     const agent = getAgent(s);
     if (opts.attachments?.length) {
       const text = typeof content === 'string' ? content : '';
@@ -600,9 +751,9 @@ function registerIpc() {
       const m = src.messages[i];
       if (m.role === 'user' && !m._ui && !m._hidden && !m._summary) { end = i; break; }
     }
-    const s = sessions.create({ cwd: src.cwd, providerId: src.providerId, model: src.model, mode: src.mode });
+    const s = sessions.create({ kind: src.kind, cwd: src.cwd, providerId: src.providerId, model: src.model, mode: src.mode });
     Object.assign(s, {
-      title: `${src.title || 'Session'} (fork)`,
+      title: `${src.title || (isChat(src) ? 'Chat' : 'Session')} (fork)`,
       ...(src.projectId ? { projectId: src.projectId } : {}),
       reasoningEffort: src.reasoningEffort,
       view: src.view,
@@ -617,11 +768,31 @@ function registerIpc() {
     sessions.save(s, true);
     return s;
   });
+  handle('session:resumeTasks', async (id) => getAgent(await loadSession(id)).resumeTodos());
   handle('session:retry', async (id, opts) => {
     const s = await loadSession(id);
     return getAgent(s).retry(opts || {});
   });
   handle('session:abort', (id) => { agents.get(id)?.abort(); return true; });
+  // A sub-agent this session started, with its transcript (the sidebar's read-only view).
+  handle('session:subagent', async (id, subId) => subagents.detail(await loadSession(id), subId, agents.get(id)?.liveSubs));
+  // Managing a session's sub-agents from the sidebar or their view. Each returns the new list.
+  const subagentAction = (fn) => async (id, ...a) => {
+    const s = await loadSession(id);
+    const agent = getAgent(s);
+    const result = fn(agent, ...a);
+    return { result, subagents: agent.subagentList() };
+  };
+  handle('session:stopSubagent', subagentAction((a, subId) => a.stopSubagent(subId)));
+  handle('session:deleteSubagent', subagentAction((a, subId) => a.removeSubagent(subId)));
+  handle('session:renameSubagent', subagentAction((a, subId, label) => a.renameSubagent(subId, label)));
+  handle('session:clearSubagents', subagentAction((a) => a.clearFinishedSubagents()));
+  // The user typed to a sub-agent from its view: queued if it is working, otherwise it resumes.
+  handle('session:messageSubagent', async (id, subId, text) => {
+    const s = await loadSession(id);
+    assertFolder(s);
+    return getAgent(s).messageSubagent(subId, text);
+  });
   handle('session:jobDetail', (id, jobId) => agents.get(id)?.jobDetail(jobId) || null);
   handle('session:cancelJob', (id, jobId) => agents.get(id)?.jobs.cancel(jobId) || false);
   handle('session:clearQueue', (id) => { const a = agents.get(id); if (a) a.queue.length = 0; return true; });
@@ -631,9 +802,11 @@ function registerIpc() {
     await getAgent(s).suggestNow().catch(() => {});
     return s.suggestion || null;
   });
-  handle('session:refreshContextWindow', async (id) => {
+  handle('session:refreshContextWindow', async (id, opts = {}) => {
     const s = await loadSession(id);
     const a = getAgent(s);
+    // The refresh button: a limit learned from an old error is forgotten and the server is asked again.
+    if (opts.forget) { try { forgetLearnedContext(a.provider().id, a.model()); } catch {} }
     await a.resolveContextWindow({ fresh: true });
     return { contextWindow: a.contextWindow(), source: a.ctxSource };
   });
@@ -677,6 +850,7 @@ function registerIpc() {
     const a = agents.get(id);
     if (a?.running) throw new Error('Stop the agent first.');
     s.messages = []; s.todos = []; s.contextTokens = 0; s.changes = {}; s.checkpoints = {};
+    s.subagents = (s.subagents || []).filter((r) => a?.liveSubs.has(r.id));
     a?.fileState.clear();
     sessions.save(s, true);
     return true;
@@ -764,11 +938,17 @@ app.whenReady().then(() => {
   powerMonitor.on('resume', () => scheduler.tick()); // runs that came due while asleep
   buildMenu();
   createWindow();
+  browser = new BrowserController({
+    getWindow: () => win,
+    onState: (st) => send('browser', st),
+    onUse: () => { if (!browser.visible) send('browser', { ...browser.state(), open: true }); },
+  });
   syncMcp().catch(() => {});
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
 app.on('before-quit', () => {
+  browser?.destroy();
   web?.stop();
   scheduler?.stop();
   sessions?.flushAll();

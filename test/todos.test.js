@@ -116,3 +116,47 @@ test('a task list left stale mid-task gets a hidden reminder', async () => {
   assert.deepStrictEqual(session.todos.map((t) => t.status), ['completed', 'completed']);
   mock.server.close();
 });
+
+test('an unfinished task list can be resumed, and is nudged to completion', async () => {
+  let n = 0;
+  const { mock, session, agent, run } = await setup((req) => {
+    n++;
+    if (n === 1) return { tool_calls: [{ name: 'todo_write', args: todos(['completed', 'in_progress', 'pending']) }] };
+    if (n === 2) return { content: 'stopping early' }; // (then the once-per-run reminder)
+    if (n === 3) return { content: 'still stopping' };
+    // Resumed run
+    if (n === 4) return { content: 'carrying on' };
+    if (n === 5) return { tool_calls: [{ name: 'todo_write', args: todos(['completed', 'completed', 'completed']) }] };
+    return { content: 'all done' };
+  });
+  await run('do three steps');
+  assert.equal(agent.openTodos().length, 2);
+
+  assert.equal(agent.resumeTodos(), true);
+  while (agent.running) await new Promise((r) => setTimeout(r, 5));
+  mock.server.close();
+  const resume = session.messages.find((m) => m._display === 'Resume tasks');
+  assert.match(resume.content, /\[x\] step 1\n\[~\] step 2\n\[ \] step 3/);
+  assert.match(resume.content, /2 unfinished tasks/);
+  // The resumed list counts as this run's: ending with it unfinished brings the reminder.
+  assert.ok(reminded(mock.requests[4]), 'reminded during the resumed run');
+  assert.equal(agent.openTodos().length, 0);
+  assert.throws(() => agent.resumeTodos(), /no unfinished tasks/);
+});
+
+test('a finished task list is cleared when the next run starts', async () => {
+  let n = 0;
+  const events = [];
+  const { mock, session, agent, run } = await setup(() => {
+    n++;
+    if (n === 1) return { tool_calls: [{ name: 'todo_write', args: todos(['completed', 'completed']) }] };
+    return { content: 'ok' };
+  });
+  agent.emit = (t, p) => events.push({ t, ...p });
+  await run('two steps');
+  assert.equal(session.todos.length, 2, 'kept until the next run');
+  await run('something else');
+  mock.server.close();
+  assert.deepEqual(session.todos, []);
+  assert.ok(events.some((e) => e.t === 'todos' && e.todos.length === 0));
+});

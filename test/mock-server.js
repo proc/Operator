@@ -9,6 +9,8 @@ function startMock(responder, { port = 0 } = {}) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ data: [{ id: 'mock-model', context_length: 32768 }, { id: 'mock-large' }] }));
     }
+    // Model details lookups (GET /models/{id}, POST /api/show) aren't chat requests.
+    if (req.method === 'GET' || req.url.endsWith('/api/show')) { res.writeHead(404); return res.end('{}'); }
     let body = '';
     for await (const c of req) body += c;
     if (req.url.endsWith('/audio/transcriptions')) {
