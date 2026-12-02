@@ -7,7 +7,7 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
     "postinstall": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs && node scripts/build-whisper.js --optional",
     "prestart": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
     "predev": "node scripts/patch-vosk.js && node scripts/build-hljs-index.mjs",
