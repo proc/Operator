@@ -35,6 +35,8 @@ const DEFAULT_CONFIG = {
   theme: 'system',
   themeLight: 'operator-light',
   themeDark: 'operator-dark',
+  vizBackground: 'off', // visualizer background: off | agent (only while an agent works) | always
+  vizScene: 'nebula', // nebula | galaxy | hyperspace | halo | ridgeline | aurora | fireworks | synthwave | supernova | plasma | blackhole | lightning | kaleidoscope | flowfield | jellyfish | ferrofluid | operator (renderer/visualizer-bg.js)
   fontSize: 14,
   uiFont: 'system', // a built-in id (see renderer/typography.js) or an installed font's name
   responseFont: '', // the agent's replies; '' = same as the interface

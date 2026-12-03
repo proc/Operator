@@ -9,6 +9,7 @@ import { linkifyFiles, showFile } from './filelinks.js';
 import { openModelPicker, makerOf, monogram } from './modelpicker.js';
 import { openMenu, closeMenu, menuIsOpen } from './menu.js';
 import { createBrowserPane } from './browser-pane.js';
+import { createVisualizerBg } from './visualizer-bg.js';
 import { openContextPanel, closeContextPanel, contextBar } from './context.js';
 import { SUB_OPEN_KEY, subagentsOpen, visibleSubagents, subagentsKey, subStatusText, parseSubOpen } from './subagents.js';
 import { AREA_KEY, areaOf, parseAreas, withOpened, startArea, sessionToOpen, areaActivity } from './areas.js';
@@ -53,6 +54,7 @@ const SLASH = [
 
 const CODE_ONLY_SLASH = ['/init', '/mode']; // not offered in a chat
 
+let vizBg = null; // the visualizer background (see visualizer-bg.js); created in init()
 const state = {
   config: null,
   info: null,
@@ -281,6 +283,8 @@ async function init() {
   refreshWhisper();
   applyTheme(state.config);
   applyTypography(state.config);
+  vizBg = createVisualizerBg({ isWorking: () => state.running.size > 0, getStats: vizStats });
+  vizBg.configure(state.config);
   transcript.setDynamic(state.config.dynamicConversations === true);
   document.documentElement.style.setProperty('--fs', (state.config.fontSize || 14) + 'px');
   if (state.config.sidebarWidth) document.documentElement.style.setProperty('--sidebar-w', state.config.sidebarWidth + 'px');
@@ -395,6 +399,7 @@ const isChat = (s) => s?.kind === 'chat';
 const projectOf = (s) => (isChat(s) ? null : (s?.projectId && state.projects?.find((p) => p.id === s.projectId)) || state.projects?.find((p) => p.isDefault));
 
 function renderSessions() {
+  vizBg?.update(); // an agent may have started or stopped: show or hide the 'agent' background
   const list = el.sessionList;
   const scroll = list.scrollTop;
   list.textContent = '';
@@ -833,6 +838,11 @@ function renderHeader() {
 }
 
 const shortModel = (m) => String(m || 'Select model').split('/').pop();
+/** The model name for the bar under the message box: no file extension or quantization suffix
+ *  (Qwen3.8-27B-UD-Q4_K_S.gguf → Qwen3.8-27B). The full name stays in the button's tooltip. */
+const barModel = (m) => shortModel(m)
+  .replace(/\.gguf$/i, '')
+  .replace(/[-_.:](?:UD[-_])?(?:I?Q\d[\w]*|F16|BF16|FP16|FP8|INT[48]|MLX|GGUF|AWQ|GPTQ|\d+bit)(?:[-_.]\w+)*$/i, '') || shortModel(m);
 const effortOf = (s) => EFFORTS.find((e) => e.id === (s?.reasoningEffort || state.config.reasoningEffort || 'default')) || EFFORTS[0];
 
 function renderControls() {
@@ -842,7 +852,7 @@ function renderControls() {
   const model = s.model || p?.defaultModel;
   el.modelBtn.textContent = '';
   const mk = makerOf(model);
-  add(el.modelBtn, monogram(mk, 'mb-mono'), h('span.ctl-label', shortModel(model)), h('span.chev', '▾'));
+  add(el.modelBtn, monogram(mk, 'mb-mono'), h('span.ctl-label', barModel(model)), h('span.chev', '▾'));
   el.modelBtn.title = `${p?.name || ''} · ${model || 'no model'}`;
   const e = effortOf(s);
   el.effortBtn.textContent = '';
@@ -1628,6 +1638,7 @@ function renderStatus() {
   const r = s && state.running.get(s.id);
   // While the agent works, the in-progress task shows a spinner (task list and side panel).
   el.app.classList.toggle('agent-working', !!r);
+  vizBg?.update();
   // The Tasks panel offers Resume only while the agent is idle.
   if (renderStatus.working !== !!r) { renderStatus.working = !!r; renderInspector(); }
   clearInterval(statusTimer);
@@ -1681,8 +1692,30 @@ function updateSend() {
 }
 
 // ------------------------------------------------------------------ agent events
+/** What the Operator visualizer scene shows about the open session and the others running. */
+function vizStats() {
+  const s = state.current;
+  return {
+    id: s?.id,
+    ctx: s?.contextTokens || 0,
+    win: s?.contextWindow || state.config.contextWindow || 128000,
+    compactAt: state.config.autoCompact !== false ? state.config.compactThreshold || 0.85 : null,
+    usage: s?.usage, model: s?.model,
+    waiting: s ? state.waiting.has(s.id) : false,
+    subagents: (s?.subagents || []).filter((r) => r.status === 'running').map((r) => ({ id: r.id, label: r.label })),
+    jobs: (s?.jobs || []).filter((j) => j.status === 'running' && j.kind !== 'agent').length,
+    sessions: [...state.running.keys()].filter((id) => id !== s?.id)
+      .map((id) => ({ id, title: state.sessions.find((x) => x.id === id)?.title || '', waiting: state.waiting.has(id) })),
+  };
+}
+
 function onAgentEvent(ev) {
   const { sessionId, type } = ev;
+  // The model's output plays the visualizer background like typing does; its thinking more quietly.
+  if (type === 'assistant:delta') { vizBg?.text(ev.text); vizBg?.text(ev.reasoning, 0.6); }
+  else if (type === 'tool:status' && ev.status === 'running') vizBg?.kick();
+  vizBg?.agent(ev, state.current?.id);
+  vizBg?.update();
   const isCurrent = state.current?.id === sessionId;
   const s = isCurrent ? state.current : null;
 
@@ -2527,7 +2560,7 @@ async function showSettings(tab) {
         state.current = await api.session.load(state.current.id).catch(() => state.current);
       }
     },
-    onSaved: (cfg) => {
+    onSaved: (cfg, { quiet } = {}) => {
       const dynChanged = (cfg.dynamicConversations === true) !== transcript.dynamic;
       state.config = cfg;
       transcript.setDynamic(cfg.dynamicConversations === true);
@@ -2536,9 +2569,10 @@ async function showSettings(tab) {
       state.modelsByProvider = {};
       applyTheme(cfg);
       applyTypography(cfg);
+      vizBg?.configure(cfg);
       document.documentElement.style.setProperty('--fs', (cfg.fontSize || 14) + 'px');
       if (state.current) { renderHeader(); renderInspector(); renderCtx(); refreshContextWindow(); if (!state.current.messages.length) renderTranscript(); }
-      toast('Settings saved');
+      if (!quiet) toast('Settings saved'); // the dialog saves on every edit and shows its own status
     },
   });
 }
@@ -2810,6 +2844,9 @@ function bindUi() {
   el.title.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); el.title.blur(); } if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); el.title.textContent = state.current.title || 'New session'; el.title.contentEditable = 'false'; el.title.blur(); } });
 
   el.input.addEventListener('input', () => { autosize(); updateSend(); updatePopup(); renderSuggestion(); });
+  // Typing plays the visualizer background, like sound in Soundwave (shortcuts don't).
+  el.input.addEventListener('keydown', (e) => { if (!e.metaKey && !e.ctrlKey && !e.isComposing) vizBg?.key(e.key); });
+  el.input.addEventListener('compositionend', (e) => vizBg?.text(e.data)); // IME input
   el.input.addEventListener('keydown', (e) => {
     if (state.popup) {
       if (e.key === 'ArrowDown') { state.popup.sel = (state.popup.sel + 1) % state.popup.items.length; drawPopup(); e.preventDefault(); return; }
@@ -2838,6 +2875,7 @@ function bindUi() {
   el.input.addEventListener('blur', () => setTimeout(closePopup, 150));
   el.input.addEventListener('scroll', () => { el.ghost.scrollTop = el.input.scrollTop; });
   el.input.addEventListener('paste', (e) => {
+    vizBg?.text(e.clipboardData?.getData('text/plain'));
     const files = [...(e.clipboardData?.files || [])].filter((f) => f.type.startsWith('image/'));
     if (files.length) { e.preventDefault(); addImageFiles(files); }
   });

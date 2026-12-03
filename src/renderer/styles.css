@@ -1003,13 +1003,15 @@ code.inline { background: color-mix(in srgb, var(--text) 8%, transparent); borde
 .send-btn:disabled { display: none; }
 .attachments { padding: 10px 12px 2px; }
 
-.composer-meta { display: flex; align-items: center; gap: 2px; padding: 6px 2px 0; min-height: 34px; }
-.ctl-btn { height: 26px; padding: 0 7px; gap: 6px; border-radius: 7px; font-size: 12.5px; line-height: 1.5; color: var(--text); }
+/* The bar under the message box: one size, one quiet colour, so it reads as a single row of settings.
+   Only a mode that changes what the agent may do (plan, accept edits, bypass) is coloured. */
+.composer-meta { display: flex; align-items: center; gap: 2px; padding: 6px 4px 0; min-height: 34px; }
+.ctl-btn { height: 26px; padding: 0 8px; gap: 6px; border-radius: 7px; font-size: 12px; font-weight: 450; line-height: 1; color: var(--text-3); }
 .ctl-btn.ctl-dim, .ctl-btn.ctl-off { color: var(--text-3); }
 .ctl-btn:hover, .ctl-btn.open { color: var(--text); }
 .ctl-btn .chev { display: none; }
-.ctl-btn .icon { width: 14px; height: 14px; color: currentColor; opacity: .75; }
-.mb-mono { margin-right: 0; }
+.ctl-btn .icon { width: 14px; height: 14px; color: currentColor; opacity: .8; }
+.composer-meta .mb-mono { width: 14px; height: 14px; border-radius: 4px; font-size: 8.5px; margin-right: 0; background: transparent; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mono-c, var(--text-3)) 55%, transparent); }
 /* Left: how far the agent may act, connectors, and what it is doing right now. Right: what answers.
    The model name gets whatever room is left and only truncates when the row is really full. */
 #model-btn { max-width: none; flex: 0 1 auto; }
@@ -1027,7 +1029,7 @@ code.inline { background: color-mix(in srgb, var(--text) 8%, transparent); borde
 .ctl-btn.mode-acceptEdits, .ctl-btn.mode-acceptEdits:hover, .ctl-btn.mode-acceptEdits.open { color: var(--green); }
 .ctl-btn.mode-plan, .ctl-btn.mode-plan:hover, .ctl-btn.mode-plan.open { color: var(--blue); }
 .ctl-btn.mode-bypass, .ctl-btn.mode-bypass:hover, .ctl-btn.mode-bypass.open { color: var(--red); }
-.composer-meta .ctx-meter { height: 26px; padding: 0 7px; gap: 6px; border-radius: 7px; font-size: 12px; flex: none; }
+.composer-meta .ctx-meter { height: 26px; padding: 0 8px; gap: 6px; border-radius: 7px; font-size: 12px; line-height: 1; flex: none; color: var(--text-3); }
 .composer-meta .ctx-meter svg { width: 14px; height: 14px; }
 .composer-meta .ctx-meter span:empty { display: none; }
 .status-line { padding: 0 4px 10px; }
@@ -1643,3 +1645,16 @@ body.platform-win32 .sidebar-top, body.platform-linux .sidebar-top, .is-web .sid
   .sw-row { padding-left: 10px; gap: 10px; }
 }
 @media (max-width: 420px) { .sw-foot { display: none; } }
+
+/* Visualizer background (visualizer-bg.js): a canvas behind the whole app. The main column is
+   already see-through; the side panels turn translucent while it shows, so it reaches the edges. */
+#viz-bg { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; pointer-events: none; opacity: 0; transition: opacity .9s ease; }
+body.viz-bg-on #viz-bg { opacity: .8; }
+html[data-theme="light"] body.viz-bg-on #viz-bg { opacity: .5; }
+.app { position: relative; z-index: 1; }
+.sidebar, .inspector { transition: background-color .9s ease; }
+body.viz-bg-on .sidebar, body.viz-bg-on .inspector { background: color-mix(in srgb, var(--bg-sidebar) 78%, transparent); }
+.viz-bg-pick { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+@media (prefers-reduced-motion: reduce) { #viz-bg { transition: none; } }
+.modal-foot .settings-status { margin-right: auto; font-size: 12px; color: var(--text-3); }
+.modal-foot .settings-status.err { color: var(--red); }

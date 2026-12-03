@@ -1,6 +1,7 @@
 // Settings modal: providers, model behavior, instructions, MCP, appearance.
 import { h, icon, fmtBytes, fill, add } from './util.js';
 import { FONTS, WIDTH, transcriptWidth, applyTypography } from './typography.js';
+import { SCENES } from './visualizer-bg.js';
 import { THEMES, themeVars, onAccent, findTheme, DEFAULT_LIGHT, DEFAULT_DARK } from './themes.js';
 let themeQuery = '';
 
@@ -93,6 +94,7 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
         p.models = await api.models.list(p.id);
         if (!p.defaultModel && p.models.length) p.defaultModel = p.models[0];
         fillModels();
+        scheduleSave(); // the fetched list (and a first default model) are settings too
         if (!quiet) toast(`Found ${p.models.length} models`);
       } catch (e) { if (!quiet) toast(e.message, true); }
       fetchBtn.disabled = false;
@@ -568,6 +570,21 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     add(content, 
       inline('Default transcript view', 'How much detail new sessions show: Verbose expands every tool call and its output; Summary shows only final replies. Change any session from the eye button in its header.', viewSeg),
       inline('Mode', 'System follows your OS light/dark setting', themeSeg),
+      inline('Visualizer background', 'A Soundwave visualizer behind the app, played by what you type and what the model writes: always, or only while an agent is working or you’re typing', (() => {
+        const seg = (key, def, opts) => h('div.segmented', opts.map(([id, label]) =>
+          h('button' + ((draft[key] || def) === id ? '.active' : ''), { on: { click: (e) => {
+            draft[key] = id;
+            for (const b of e.currentTarget.parentNode.children) b.classList.toggle('active', b === e.currentTarget);
+          } } }, label)));
+        return h('div.viz-bg-pick',
+          seg('vizBackground', 'off', [['off', 'Off'], ['agent', 'Working'], ['always', 'Always']]),
+          (() => {
+            const sel = h('select.select.select-sm', { 'aria-label': 'Visualizer' }, SCENES.map(([id, label]) => h('option', { value: id }, label)));
+            sel.value = draft.vizScene || 'nebula';
+            sel.addEventListener('change', () => (draft.vizScene = sel.value));
+            return sel;
+          })());
+      })()),
       inline('Dynamic conversations', 'Load and unload messages as you scroll in long conversations. This improves performance, but screen readers can’t reach messages while they’re unloaded.', toggleKey('dynamicConversations', false)),
       inline('Interface font', 'Menus, the sidebar and your messages', fontPicker('uiFont')),
       inline('Response font', 'The agent’s replies; code stays monospace', fontPicker('responseFont', 'Same as interface')),
@@ -956,41 +973,76 @@ export function openSettings({ api, config, onSaved, onDataChanged, onConnectors
     content.scrollTop = keep;
   }
 
-  async function persist(close = true) {
-    const providers = draft.providers.map((p) => {
-      const out = { ...p };
-      delete out.hasKey;
-      delete out._triedModels;
-      out.apiKey = newKeys[p.id] !== undefined && newKeys[p.id] !== '' ? newKeys[p.id] : undefined;
-      if (out.contextWindowOverride) out.contextWindowOverride = Number(out.contextWindowOverride); else delete out.contextWindowOverride;
-      return out;
-    });
-    const { recentWorkspaces, lastWorkspace, windowBounds, ...rest } = draft;
-    const saved = await api.config.update({ ...rest, providers });
-    // Keep the draft's hasKey flags fresh
-    for (const p of draft.providers) { const s = saved.providers.find((x) => x.id === p.id); if (s) p.hasKey = s.hasKey; }
-    onSaved(saved);
-    if (close) { backdrop.remove(); document.removeEventListener('keydown', onKey, true); }
+  // Every edit saves on its own, shortly after it is made: there is no Save button.
+  // Saves run one at a time, in order, so a slow one can't land after a newer one.
+  let saving = Promise.resolve();
+  let lastSaved = null;
+  const snapshot = () => JSON.stringify([draft, newKeys]);
+  function persist(close = false, { quiet = true } = {}) {
+    saving = saving.then(async () => {
+      const providers = draft.providers.map((p) => {
+        const out = { ...p };
+        delete out.hasKey;
+        delete out._triedModels;
+        out.apiKey = newKeys[p.id] !== undefined && newKeys[p.id] !== '' ? newKeys[p.id] : undefined;
+        if (out.contextWindowOverride) out.contextWindowOverride = Number(out.contextWindowOverride); else delete out.contextWindowOverride;
+        return out;
+      });
+      const { recentWorkspaces, lastWorkspace, windowBounds, ...rest } = draft;
+      setStatus('Saving…');
+      const saved = await api.config.update({ ...rest, providers });
+      // Keep the draft's hasKey flags fresh
+      for (const p of draft.providers) { const s = saved.providers.find((x) => x.id === p.id); if (s) p.hasKey = s.hasKey; }
+      lastSaved = snapshot();
+      onSaved(saved, { quiet });
+      setStatus('All changes saved');
+    }).catch((e) => { setStatus('Couldn’t save', true); toast(e.message, true); });
+    if (close) saving.then(remove);
+    return saving;
   }
+  let saveTimer = 0;
+  /** Save soon if anything changed; a burst of edits (typing, dragging a slider) saves once. */
+  function scheduleSave(delay = 500) {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { saveTimer = 0; if (snapshot() !== lastSaved) persist(); }, delay);
+  }
+  /** Save now if anything is still unsaved (closing, ⌘S). */
+  function flush() {
+    clearTimeout(saveTimer); saveTimer = 0;
+    return snapshot() !== lastSaved ? persist() : saving;
+  }
+  lastSaved = snapshot();
+
+  const status = h('span.settings-status', 'Changes save automatically');
+  function setStatus(text, err = false) { status.textContent = text; status.classList.toggle('err', err); }
 
   const backdrop = h('div.modal-backdrop');
   const modal = h('div.modal',
     h('div.modal-head', h('h2', 'Settings'), h('button.btn.btn-icon', { on: { click: () => close() } }, icon('x'))),
     h('div.modal-body', nav, content),
-    h('div.modal-foot', h('button.btn', { on: { click: () => close() } }, 'Cancel'), h('button.btn.btn-primary', { on: { click: () => persist().catch((e) => toast(e.message, true)) } }, 'Save')),
+    h('div.modal-foot', status, h('button.btn.btn-primary', { on: { click: () => close() } }, 'Done')),
   );
   add(backdrop, modal);
+  // Edits happen in each control's own handlers, which change `draft`. Watching the events that
+  // cause them catches every control, including ones added later. Handlers run first (bubble phase),
+  // and the save waits a moment, so it sees the change. API keys save when you leave the field,
+  // not on every keystroke.
+  modal.addEventListener('input', (e) => { if (e.target.type !== 'password') scheduleSave(); });
+  modal.addEventListener('change', () => scheduleSave(150));
+  modal.addEventListener('click', () => scheduleSave(150));
   backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) close(); });
   const onKey = (e) => {
     if (e.key === 'Escape') { e.stopPropagation(); close(); }
-    if (e.key === 's' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); persist(); }
+    if (e.key === 's' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); flush(); }
   };
-  function close() {
-    applyTheme(config);
-    applyTypography(config);
-    document.documentElement.style.setProperty('--fs', (config.fontSize || 14) + 'px');
+  function remove() {
     backdrop.remove();
     document.removeEventListener('keydown', onKey, true);
+  }
+  /** Closing keeps every change: anything not yet saved is saved first. */
+  function close() {
+    remove();
+    flush();
   }
   document.addEventListener('keydown', onKey, true);
   document.getElementById('modal-root').append(backdrop);
