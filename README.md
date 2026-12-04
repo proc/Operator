@@ -25,6 +25,32 @@ Open **Settings → Providers**, pick a preset or enter a base URL, API key and 
 - **Background and scheduled tasks**, **deep research** with citations, and reading of PDF and Office documents.
 - **Offline voice input** with Whisper or Vosk.
 - **Web access**: use Operator from a browser on another device, with built-in Tailscale support.
+- **Visualizer backgrounds**: 17 animated scenes behind the app, driven by what you type and what the agent does.
+
+## Visualizers
+
+Turn one on in **Settings → Appearance → Visualizer background**, either always or only while an agent is working. Most scenes play the text like music: every character you type or the model streams hits a band of a spectrum, and tool calls hit like kicks.
+
+The **Operator** scene draws the agent itself. The core glows with token throughput and a lattice fires with each streamed chunk. Rings around it show the context window, the cache-hit share and the plan's todos. Running tools orbit as tethered satellites and sub-agents as moons. Changed files appear with their +/- lines, and other running sessions show as planets.
+
+<p align="center"><img src="docs/images/visualizer-operator.png" alt="The Operator visualizer behind a busy session: two background sub-agents, a running bash satellite, changed files, and two other sessions orbiting as planets" width="900"></p>
+
+<table>
+  <tr>
+    <td><img src="docs/images/visualizer-synthwave.png" alt="Synthwave visualizer"><p align="center">Synthwave</p></td>
+    <td><img src="docs/images/visualizer-blackhole.png" alt="Black Hole visualizer"><p align="center">Black Hole</p></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/visualizer-aurora.png" alt="Aurora visualizer"><p align="center">Aurora</p></td>
+    <td><img src="docs/images/visualizer-jellyfish.png" alt="Jellyfish visualizer"><p align="center">Jellyfish</p></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/visualizer-supernova.png" alt="Supernova visualizer"><p align="center">Supernova</p></td>
+    <td><img src="docs/images/visualizer-lightning.png" alt="Lightning visualizer"><p align="center">Lightning</p></td>
+  </tr>
+</table>
+
+The other scenes are Nebula, Galaxy, Hyperspace, Halo, Ridgeline, Fireworks, Plasma, Kaleidoscope, Flow Field and Ferrofluid.
 
 ## Documentation
 

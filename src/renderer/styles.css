@@ -280,7 +280,13 @@ code.inline { font-family: var(--mono); font-size: .86em; background: var(--bg-s
 .reasoning .chev { transition: transform .15s; }
 .reasoning[open] .chev { transform: rotate(90deg); }
 .reasoning-body { font-size: 13px; color: var(--text-2); border-left: 2px solid var(--border); padding: 4px 0 4px 14px; margin: 6px 0 4px 6px; white-space: pre-wrap; max-height: 360px; overflow-y: auto; }
-.reasoning.live summary .label { background: linear-gradient(90deg, var(--text-3) 0%, var(--text) 50%, var(--text-3) 100%); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.6s linear infinite; }
+/* Thinking live: body-size words, no shimmer, and the status line's growing and shrinking star in the icon's place. */
+.reasoning.live summary { font-size: var(--fs); color: var(--text-2); }
+.reasoning.live summary > .icon:not(.chev) { display: none; }
+.reasoning summary .spin-think { display: none; }
+.reasoning.live summary .spin-think { display: inline-block; order: -1; width: 15px; flex: none; text-align: center; color: var(--accent); font-size: 20px; line-height: 1; }
+.reasoning.live summary .spin-think::before { content: '✻'; animation: think-star 1.2s steps(1, end) infinite; }
+@media (prefers-reduced-motion: reduce) { .reasoning.live summary .spin-think::before { animation: none; } }
 
 /* tool cards */
 .tools { display: flex; flex-direction: column; gap: 6px; margin: 8px 0 14px; }
@@ -377,7 +383,7 @@ code.inline { font-family: var(--mono); font-size: .86em; background: var(--bg-s
 .ctx-meter .bar { stroke: var(--text-3); stroke-linecap: round; transition: stroke-dashoffset .3s; }
 .ctx-meter.warn .bar { stroke: var(--yellow); } .ctx-meter.crit .bar { stroke: var(--red); }
 
-.status-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); padding: 0 6px 8px; }
+.status-line { display: flex; align-items: center; gap: 8px; font-size: var(--fs); color: var(--text-2); padding: 0 6px 8px; }
 /* Reasoning: the ring gives way to a star that grows and shrinks through ·✢✳✶✻✽ (both share the slot so the text doesn't move). */
 .status-line .spin-think { display: inline-block; width: 24px; flex: none; text-align: center; color: var(--accent); font-size: 24px; line-height: 1; }
 .status-line .spin-think::before { content: '✻'; animation: think-star 1.2s steps(1, end) infinite; }
@@ -672,7 +678,7 @@ code.inline { font-family: var(--mono); font-size: .86em; background: var(--bg-s
 .composer.has-suggestion textarea::placeholder { color: var(--text-2); opacity: .75; }
 
 /* ---------- transcript views ---------- */
-.view-summary .msg-assistant.step:not(.expanded):not(:has(.awaiting-approval)) { display: none; }
+.view-summary .msg-assistant.step:not(.expanded):not(:has(.awaiting-approval)):not(:has(> details.reasoning.live)) { display: none; } /* live thinking stays visible */
 .view-summary .msg-assistant.final:not(.expanded) > .tools > .tool:not(.awaiting-approval),
 .view-summary .msg-assistant.final:not(.expanded) > details.reasoning { display: none; }
 .view-summary .msg-assistant.step:not(.expanded):has(.awaiting-approval) > :not(.tools),
@@ -739,10 +745,7 @@ code.inline { font-family: var(--mono); font-size: .86em; background: var(--bg-s
 .vm-active .icon { width: 12px; height: 12px; }
 .vm-sep { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; color: var(--text-3); padding: 8px 12px 4px; background: var(--bg-sunken); border-bottom: 1px solid var(--border); }
 .vm-name small.vm-note { font-family: var(--font); color: var(--yellow); white-space: normal; }
-/* status word rotation */
-.status-line .status-text.swap { animation: word-in .35s ease-out; }
-@keyframes word-in { from { opacity: 0; transform: translateY(3px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
-@media (prefers-reduced-motion: reduce) { .status-line .status-text.swap { animation: none; } }
+/* The status words change in place: no fade. Only the star moves (grows and shrinks), like Claude Code. */
 
 /* ---------- background jobs ---------- */
 .job { padding: 5px 0; border-bottom: 1px solid var(--border); }
@@ -1023,7 +1026,7 @@ code.inline { background: color-mix(in srgb, var(--text) 8%, transparent); borde
 .transcript-wrap > .status-line { max-width: calc(var(--col) + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter) 28px; gap: 8px; min-height: 22px; }
 .transcript-wrap > .status-line .status-text { min-width: 0; }
 .transcript-wrap > .status-line .spin-think { width: 24px; font-size: 24px; margin: -3px 0; }
-.transcript:has(+ .status-line:not(.hidden)) { padding-bottom: 14px; }
+.transcript:has(+ .status-line:not(.hidden)):not(:has(details.reasoning.live)) { padding-bottom: 14px; }
 .mode-dot { display: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .ctl-btn[class*="mode-"]:not(.mode-default) .mode-dot { display: block; }
 .ctl-btn.mode-acceptEdits, .ctl-btn.mode-acceptEdits:hover, .ctl-btn.mode-acceptEdits.open { color: var(--green); }
@@ -1461,9 +1464,11 @@ html.resizing-browser { cursor: col-resize; user-select: none; }
 .tool-group-head .g-now:not(:empty)::before { content: '· '; }
 .tool-group-head .g-now:empty { display: none; }
 .tool-group-head.open .g-now { display: none; }
-/* Like Claude Code: while the model thinks, only the status line under the chat says so.
-   The thoughts appear as "Thought for Ns" once it moves on (always shown in the verbose view). */
-details.reasoning.live:not([open]) { display: none; }
+/* Like Claude Code: while the model thinks, one line — the "Thinking…" row, carrying the status
+   words and timer (app.js syncThinkingRow) — which opens to show the thoughts streaming. The status
+   line steps aside until the row becomes "Thought for Ns". */
+.transcript-wrap:has(details.reasoning.live) > .status-line { display: none; }
+.reasoning.live summary .r-time { color: var(--text-3); font-variant-numeric: tabular-nums; }
 
 /* A project whose workspace folder no longer exists */
 .project-head.missing .ph-name { color: var(--yellow); text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--yellow) 50%, transparent); }

@@ -23,10 +23,13 @@
 // - Jellyfish: three glowing medusae pulsing in a deep-sea current, trailing wavy tentacles.
 // - Ferrofluid: a liquid-metal sphere bristling with magnetic spikes, flinging droplets on kicks.
 // - Operator: not a Soundwave port. It draws Operator itself: the model as a core that glows with
-//   token throughput, the context window as a ring (with the auto-compact mark), a minute of
-//   tokens/sec history, the streamed characters flying out, what you type flying in, each tool
-//   call as a tethered satellite, sub-agents and background jobs as moons, other running sessions
-//   as planets. It reads real events through `agent(ev)` and `getStats()`.
+//   token throughput, a neural lattice firing with each streamed chunk, the mix of answer /
+//   reasoning / tool tokens, a minute of tokens/sec history, the context window (with the
+//   auto-compact mark) and the cache-hit share, the plan's todos, a two-minute clock of tool calls
+//   by kind, each running tool as a tethered satellite, changed files with their +/- lines,
+//   sub-agents and jobs as moons, other running sessions as planets, a radar sweep while waiting
+//   for the first token, shockwaves per request, and a starfield that warps with throughput.
+//   It reads real events through `agent(ev)` and `getStats()`.
 //
 // Soundwave drives them with the music's spectrum. Here the "music" is text: every character you
 // type, and every character the model streams (its answer and its thinking), hits a band of a
@@ -60,6 +63,7 @@ const FLOW_PARTICLES = 240, TRAIL_LEN = 16; // Flow Field
 const PLANKTON = 65; // Jellyfish
 const FERRO_DROPS = 48; // Ferrofluid
 const MAX_GLYPHS = 160, HIST = 120, HIST_STEP = 0.5; // Operator: a minute of throughput in half-second bars
+const LATTICE = 28, MAX_SYNAPSES = 140, MAX_COMETS = 90, WARP_STARS = 170, TIMELINE_SPAN = 120; // Operator
 const OK = [74, 222, 128], ERR = [248, 113, 113], AMBER = [251, 191, 36], GREY = [148, 163, 184];
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace';
 // Soundwave's accent gradient: cyan → violet → magenta.
@@ -173,6 +177,14 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
   let opChars = 0, opRate = 0, opHeat = 0, opKind = 'text', opSpin = 0, opWave = 0, opToolSlot = 0;
   let ctxShown = 0, compacting = false, opStats = null;
   const opHist = new Float32Array(HIST); let opHistHead = 0, opHistAcc = 0, opHistChars = 0;
+  // The lattice: nodes around the core, each wired to three others; pulses run along the wires.
+  const latNodes = Array.from({ length: LATTICE }, (_, i) => ({ a: (i / LATTICE) * TAU + (Math.random() - 0.5) * 0.18, r: 0.4 + Math.random() * 0.22, glow: 0 }));
+  const latEdges = []; for (let i = 0; i < LATTICE; i++) for (const k of [1, 5, 11]) latEdges.push([i, (i + k) % LATTICE]);
+  let synapses = [], comets = [], opWaves = [], timeline = [], beams = [];
+  const warp = Array.from({ length: WARP_STARS }, () => ({ a: Math.random() * TAU, d: Math.random(), sp: 0.5 + Math.random() }));
+  const mix = { text: 0, reasoning: 0, tool: 0 }; // recent characters by kind, decaying
+  const catCounts = {}; let opSession = null, waitingSince = null, lastTtft = null, sweep = 0;
+  let fileSeen = new Map(), fileFlash = new Map(); // path → "added/removed" last seen, and flash timers
   // Aurora's and Synthwave's night sky
   const sky = Array.from({ length: SKY_STARS }, () => [Math.random(), Math.random(), Math.random() * TAU]);
   // Hyperspace
@@ -1362,6 +1374,10 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
 
   // ---------------------------------------------------------------- Operator
   const KIND_COL = { text: ACCENT, reasoning: ACCENT2, tool: ACCENT3 };
+  const CAT_COL = { read: ACCENT, edit: ACCENT3, exec: AMBER, web: ACCENT2, agent: OK, other: GREY };
+  const toolCat = (n = '') => /web|fetch|http|url|browse/i.test(n) ? 'web' : /read|grep|glob|list|ls\b|find|view|search/i.test(n) ? 'read'
+    : /edit|write|patch|apply|create|replace|delete|move|rename/i.test(n) ? 'edit' : /bash|shell|exec|run|terminal|command/i.test(n) ? 'exec'
+    : /agent|task/i.test(n) ? 'agent' : 'other';
   const opR = (mw, mh) => Math.min(mw, mh) * 0.24;
   /** Characters streamed by a session fly out of its emitter (the core, or another session's planet). */
   function emitGlyphs(str, kind, from) {
@@ -1379,6 +1395,17 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
     if (glyphs.length >= MAX_GLYPHS) return;
     glyphs.push({ ch: ch === ' ' ? '·' : ch, from: 'user', t: 0, off: (Math.random() - 0.5) * 0.5, life: 0, max: 0.9, kind: 'user', size: 13 });
   }
+  /** A pulse along a lattice wire; when it lands it may set off the next one (a cascade). */
+  function fire(from, kind, gen = 0) {
+    if (synapses.length >= MAX_SYNAPSES) return;
+    const wires = latEdges.filter(([a, b]) => a === from || b === from);
+    const [a, b] = wires[Math.floor(Math.random() * wires.length)];
+    synapses.push({ from, to: a === from ? b : a, t: 0, sp: 1.6 + Math.random() * 1.6, kind, gen });
+  }
+  function emitComet(kind) {
+    if (comets.length >= MAX_COMETS) return;
+    comets.push({ a: Math.random() * TAU, d: 0.12, sp: 0.35 + Math.random() * 0.5, curl: (Math.random() < 0.5 ? -1 : 1) * (0.8 + Math.random()), kind, trail: [], life: 0, max: 1.4 + Math.random() });
+  }
   function opEvent(ev, current) {
     const { type, sessionId } = ev, mine = sessionId === current;
     const from = mine ? 'core' : sessionId;
@@ -1389,15 +1416,25 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
         if (t?.id && t.name) toolNames.set(t.id, t.name);
         toolChars += 8; // tool arguments arrive as a length, not text: count a little each flush
       }
-      if (mine) { opChars += n + toolChars; opKind = ev.text ? 'text' : ev.reasoning ? 'reasoning' : ev.tools ? 'tool' : opKind; }
+      if (mine) {
+        opChars += n + toolChars; opKind = ev.text ? 'text' : ev.reasoning ? 'reasoning' : ev.tools ? 'tool' : opKind;
+        mix.text += ev.text?.length || 0; mix.reasoning += ev.reasoning?.length || 0; mix.tool += toolChars;
+        if (waitingSince !== null) { lastTtft = time - waitingSince; waitingSince = null; }
+        const k = ev.text ? 'text' : ev.reasoning ? 'reasoning' : 'tool';
+        for (let i = 0, c = Math.min(3, 1 + Math.floor((n + toolChars) / 30)); i < c; i++) fire(Math.floor(Math.random() * LATTICE), k);
+        if (Math.random() < 0.7) emitComet(k);
+      }
       if (ev.text) emitGlyphs(ev.text, 'text', from);
       if (ev.reasoning) emitGlyphs(ev.reasoning, 'reasoning', from);
       if (ev.tools && !ev.text && !ev.reasoning && Math.random() < 0.5) emitGlyphs('{}:"",', 'tool', from);
     } else if (type === 'tool:status' && mine) {
       let t = tools.find((x) => x.id === ev.toolCallId);
       if (!t) {
-        t = { id: ev.toolCallId, name: toolNames.get(ev.toolCallId) || 'tool', session: current, angle: opToolSlot++ * 2.39996 - Math.PI / 2, r: 0, life: 0, done: -1, state: 'running', pulses: [] };
+        const name = toolNames.get(ev.toolCallId) || 'tool', cat = toolCat(name);
+        t = { id: ev.toolCallId, name, cat, session: current, angle: opToolSlot++ * 2.39996 - Math.PI / 2, r: 0, life: 0, done: -1, state: 'running', pulses: [] };
         tools.push(t); if (tools.length > 14) tools.shift();
+        timeline.push({ id: t.id, cat, t0: time, t1: null, state: 'running' });
+        catCounts[cat] = (catCounts[cat] || 0) + 1;
       }
       t.state = ev.status === 'awaiting-approval' ? 'waiting' : 'running';
     } else if (type === 'tool:progress' && mine) {
@@ -1405,22 +1442,32 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       if (t && t.pulses.length < 6) t.pulses.push(0);
     } else if (type === 'tool:result' && mine) {
       const t = tools.find((x) => x.id === ev.toolCallId), st = ev.message?._status;
-      if (t) { t.state = st === 'error' ? 'error' : st === 'cancelled' || st === 'denied' ? 'cancelled' : 'ok'; t.done = 0; }
+      const state = st === 'error' ? 'error' : st === 'cancelled' || st === 'denied' ? 'cancelled' : 'ok';
+      if (t) { t.state = state; t.done = 0; }
+      const e = timeline.find((x) => x.id === ev.toolCallId); if (e) { e.t1 = time; e.state = state; }
     } else if (type === 'compacting' && mine) compacting = !!ev.active;
     else if (type === 'compacted' && mine) { compacting = false; opFlashes.push({ t: 0, col: ACCENT2, inward: true }); }
-    else if (type === 'assistant:start' && mine) opFlashes.push({ t: 0, col: ACCENT, inward: false });
-    else if (type === 'done' && mine) opFlashes.push({ t: 0, col: OK, inward: false });
+    else if (type === 'assistant:start' && mine) { opFlashes.push({ t: 0, col: ACCENT, inward: false }); waitingSince = time; }
+    else if (type === 'message' && mine && ev.message?.role === 'user') waitingSince = time;
+    else if (type === 'usage' && mine) opWaves.push({ t: 0 }); // a model request finished
+    else if (type === 'done' && mine) { opFlashes.push({ t: 0, col: OK, inward: false }); waitingSince = null; }
   }
   function stepOperator(dt) {
     opStats = getStats() || {};
+    if (opStats.id !== opSession) { // another session: its own clock, counts and files
+      opSession = opStats.id; timeline = []; beams = []; for (const k in catCounts) delete catCounts[k];
+      fileSeen = new Map((opStats.changes || []).map((c) => [c.path, `${c.added}/${c.removed}`])); fileFlash = new Map();
+    }
     opSpin += dt * (0.12 + opHeat * 0.5);
     opWave += dt * (1 + opHeat * 4);
+    sweep += dt * 3.2;
     // Throughput in tokens/sec (about 4 characters a token), smoothed, plus its history.
     const inst = opChars / 4 / Math.max(dt, 1e-3);
     opRate += (inst - opRate) * Math.min(1, dt * 2.5);
     opHistChars += opChars; opChars = 0; opHistAcc += dt;
     if (opHistAcc >= HIST_STEP) { opHist[opHistHead] = opHistChars / 4 / opHistAcc; opHistHead = (opHistHead + 1) % HIST; opHistAcc = 0; opHistChars = 0; }
     opHeat += (Math.min(1, opRate / 60) - opHeat) * Math.min(1, dt * 3);
+    for (const k in mix) mix[k] *= Math.exp(-dt / 10); // the last ten seconds or so
     const frac = opStats.win ? Math.min(1, (opStats.ctx || 0) / opStats.win) : 0;
     ctxShown += (frac - ctxShown) * Math.min(1, dt * 2.2); // compaction drains the ring visibly
     for (const g of glyphs) {
@@ -1429,6 +1476,19 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       else { g.d += g.sp * dt * (1 + opHeat * 0.8); g.an += g.curl * dt * 0.35; }
     }
     glyphs = glyphs.filter((g) => g.life < g.max);
+    // Lattice pulses travel, land, light their node and sometimes fire onward.
+    for (const n of latNodes) n.glow = Math.max(0, n.glow - dt * 2.2);
+    const landed = [];
+    for (const sy of synapses) { sy.t += dt * sy.sp; if (sy.t >= 1) landed.push(sy); }
+    synapses = synapses.filter((sy) => sy.t < 1);
+    for (const sy of landed) { latNodes[sy.to].glow = 1; if (sy.gen < 2 && Math.random() < 0.45) fire(sy.to, sy.kind, sy.gen + 1); }
+    for (const c of comets) {
+      c.life += dt; c.d += c.sp * dt * (1 + opHeat); c.a += c.curl * dt * 0.6;
+      c.trail.push([c.a, c.d]); if (c.trail.length > 10) c.trail.shift();
+    }
+    comets = comets.filter((c) => c.life < c.max);
+    const warpSp = 0.025 + opHeat * 0.9 + beat * 0.25;
+    for (const w of warp) { w.d += dt * warpSp * w.sp * (0.25 + w.d); if (w.d > 1) { w.d = 0.04 + Math.random() * 0.1; w.a = Math.random() * TAU; } }
     const cur = opStats.id;
     tools = tools.filter((t) => t.session === cur); // switching sessions clears the other one's tools
     for (const t of tools) {
@@ -1440,16 +1500,80 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       t.pulses = t.pulses.map((p) => p + dt * 1.6).filter((p) => p < 1);
     }
     tools = tools.filter((t) => t.done < 1.3);
+    timeline = timeline.filter((e) => e.t1 === null || time - e.t1 < TIMELINE_SPAN);
+    // Files whose line counts changed get a beam from the core and a flash.
+    for (const c of opStats.changes || []) {
+      const key = `${c.added}/${c.removed}`;
+      if (fileSeen.get(c.path) !== key) { fileSeen.set(c.path, key); fileFlash.set(c.path, 1); beams.push({ path: c.path, t: 0 }); }
+    }
+    for (const [k, v] of fileFlash) { if (v - dt * 0.8 <= 0) fileFlash.delete(k); else fileFlash.set(k, v - dt * 0.8); }
+    for (const b of beams) b.t += dt * 1.8;
+    beams = beams.filter((b) => b.t < 1);
     for (const f of opFlashes) f.t += dt;
     opFlashes = opFlashes.filter((f) => f.t < 1);
+    for (const wv of opWaves) wv.t += dt * 0.9;
+    opWaves = opWaves.filter((wv) => wv.t < 1);
   }
-  const moonCount = (st) => (st.subagents || []).length + (st.jobs || 0);
   function drawOperator(cx, cy, mw, mh, alpha, dark, left, top) {
     const st = opStats || {}, R = opR(mw, mh), core = R * 0.2, col = KIND_COL[opKind] || ACCENT;
-    const working = isWorking();
+    const working = isWorking(), top0 = -Math.PI / 2;
     ctx.lineCap = 'round';
     const arc = (r, a0, a1, lw, style) => { ctx.lineWidth = lw; ctx.strokeStyle = style; ctx.beginPath(); ctx.arc(cx, cy, r, a0, a1); ctx.stroke(); };
+    const dot = (x, y, r, style) => { ctx.fillStyle = style; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill(); };
+    const at = (a, r) => [cx + Math.cos(a) * r, cy + Math.sin(a) * r];
     const text = (str, x, y, size, color, align = 'center') => { ctx.font = `${size}px ${MONO}`; ctx.textAlign = align; ctx.textBaseline = 'middle'; ctx.fillStyle = color; ctx.fillText(str, x, y); };
+    const ink = dark ? WHITE : [100, 116, 139];
+
+    // Warp starfield (the conversation area only): drifting when idle, streaking when the tokens fly.
+    // Kept above the message box, so nothing streaks through the readout under it.
+    const foot = document.querySelector('.main > footer')?.getBoundingClientRect();
+    ctx.save(); ctx.beginPath(); ctx.rect(left, top, mw, (foot ? foot.top : top + mh) - top); ctx.clip();
+    const far = Math.hypot(mw, mh) / 2, streak = 0.01 + opHeat * 0.09 + beat * 0.03;
+    ctx.lineWidth = 1.2;
+    for (const w of warp) {
+      const [x0, y0] = at(w.a, w.d * far), [x1, y1] = at(w.a, Math.max(0, w.d - streak * w.sp) * far);
+      ctx.strokeStyle = rgba(lerp(ink, ACCENT, 0.3), Math.min(0.5, w.d * (0.25 + opHeat * 0.35)) * alpha);
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1 + 0.1, y1); ctx.stroke();
+    }
+    // A faint polar grid, turning slowly: the instrument everything sits on.
+    ctx.lineWidth = 1; ctx.strokeStyle = rgba(ink, 0.035 * alpha);
+    for (let i = 0; i < 24; i++) { const a = (i / 24) * TAU + opSpin * 0.15, [x0, y0] = at(a, R * 0.3), [x1, y1] = at(a, far); ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); }
+    for (const k of [0.5, 1.33, 1.75, 2.3, 3]) { ctx.beginPath(); ctx.arc(cx, cy, R * k, 0, TAU); ctx.stroke(); }
+    ctx.restore();
+
+    // Request shockwaves.
+    for (const wv of opWaves) arc(R * (1 + wv.t * 1.2), 0, TAU, 3 * (1 - wv.t) + 0.5, rgba(ACCENT, 0.45 * (1 - wv.t) ** 1.5 * alpha));
+
+    // Radar sweep while waiting for the first token.
+    if (waitingSince !== null && ctx.createConicGradient) {
+      const cg = ctx.createConicGradient(sweep - 1.2, cx, cy);
+      cg.addColorStop(0, rgba(ACCENT, 0)); cg.addColorStop(1.2 / TAU, rgba(ACCENT, 0.22 * alpha)); cg.addColorStop(1.2 / TAU + 0.002, rgba(ACCENT, 0)); cg.addColorStop(1, rgba(ACCENT, 0));
+      ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(cx, cy, R * 0.95, 0, TAU); ctx.fill();
+      const [sx, sy] = at(sweep, R * 0.95); ctx.lineWidth = 1.5; ctx.strokeStyle = rgba(ACCENT, 0.6 * alpha);
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(sx, sy); ctx.stroke();
+    }
+
+    // The lattice: faint wires, glowing nodes, pulses racing between them (curved through the middle).
+    const np = latNodes.map((n) => at(n.a + opSpin * 0.25, R * n.r));
+    const ctl = (a, b) => [(np[a][0] + np[b][0]) / 2 * 0.65 + cx * 0.35, (np[a][1] + np[b][1]) / 2 * 0.65 + cy * 0.35];
+    ctx.lineWidth = 1;
+    for (const [a, b] of latEdges) {
+      const lit = Math.max(latNodes[a].glow, latNodes[b].glow), [qx, qy] = ctl(a, b);
+      ctx.strokeStyle = rgba(lerp(ACCENT2, ACCENT, lit), (0.04 + lit * 0.18) * alpha);
+      ctx.beginPath(); ctx.moveTo(...np[a]); ctx.quadraticCurveTo(qx, qy, ...np[b]); ctx.stroke();
+    }
+    for (const sy of synapses) {
+      const [qx, qy] = ctl(sy.from, sy.to), c = KIND_COL[sy.kind] || ACCENT;
+      const pt = (t) => { const u = 1 - t; return [u * u * np[sy.from][0] + 2 * u * t * qx + t * t * np[sy.to][0], u * u * np[sy.from][1] + 2 * u * t * qy + t * t * np[sy.to][1]]; };
+      const [x, y] = pt(sy.t), [px, py] = pt(Math.max(0, sy.t - 0.18));
+      ctx.lineWidth = 2; ctx.strokeStyle = rgba(c, 0.55 * alpha); ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(x, y); ctx.stroke();
+      dot(x, y, 4.5, rgba(c, 0.18 * alpha)); dot(x, y, 1.8, rgba(lerp(c, WHITE, 0.6), 0.95 * alpha));
+    }
+    latNodes.forEach((n, i) => {
+      const [x, y] = np[i];
+      if (n.glow > 0.02) dot(x, y, 4 + n.glow * 9, rgba(ACCENT, 0.16 * n.glow * alpha));
+      dot(x, y, 1.6 + n.glow * 1.8, rgba(lerp(ACCENT2, WHITE, n.glow * 0.7), (0.25 + n.glow * 0.7) * alpha));
+    });
 
     // The core: brighter and bigger with throughput, tinted by what's streaming.
     const glow = core * (1.6 + opHeat * 1.6 + beat * 0.4);
@@ -1461,10 +1585,19 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
     for (let i = 0; i <= 96; i++) { // a wobbling rim, played by the bands like the other scenes
       const a = (i / 96) * TAU, e = bands[Math.floor((i % 48) / 48 * (BANDS - 1))];
       const r = core * (1 + e * 0.35 * (working ? 1 : 0.4) + Math.sin(a * 6 + opWave) * 0.03 * (1 + opHeat * 3));
-      const x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
+      const [x, y] = at(a, r);
       if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     }
     ctx.lineWidth = 1.6; ctx.strokeStyle = rgba(lerp(col, WHITE, 0.4), (0.55 + opHeat * 0.4) * alpha); ctx.stroke();
+    // The token mix around the core: answer / reasoning / tool arguments over the last few seconds.
+    const mixSum = mix.text + mix.reasoning + mix.tool;
+    if (mixSum > 2) {
+      let a0 = top0 + opSpin * 0.4;
+      for (const k of ['text', 'reasoning', 'tool']) {
+        const span = (mix[k] / mixSum) * TAU; if (span < 0.02) continue;
+        arc(core * 1.55, a0 + 0.04, a0 + span - 0.04, 3.5, rgba(KIND_COL[k], 0.75 * alpha)); a0 += span;
+      }
+    }
 
     // Flashes: a reply starting, a turn finishing, a compaction (that one rushes inward).
     for (const f of opFlashes) {
@@ -1472,20 +1605,31 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       arc(Math.max(1, r), 0, TAU, 2.5 * (1 - f.t) + 0.5, rgba(f.col, 0.6 * (1 - f.t) * alpha));
     }
 
+    // Comets: tokens spiralling out with tails.
+    for (const c of comets) {
+      const f = c.life / c.max, k = KIND_COL[c.kind] || ACCENT, fade = Math.min(1, f * 6) * (1 - f);
+      ctx.lineWidth = 2;
+      for (let i = 1; i < c.trail.length; i++) {
+        const [a0, d0] = c.trail[i - 1], [a1, d1] = c.trail[i];
+        ctx.strokeStyle = rgba(k, (i / c.trail.length) * 0.5 * fade * alpha);
+        ctx.beginPath(); ctx.moveTo(...at(a0, R * 1.3 * d0)); ctx.lineTo(...at(a1, R * 1.3 * d1)); ctx.stroke();
+      }
+      const [hx, hy] = at(c.a, R * 1.3 * c.d); dot(hx, hy, 2, rgba(lerp(k, WHITE, 0.6), 0.9 * fade * alpha));
+    }
+
     // Throughput history: one bar per half second going back a minute, clockwise from the top.
     const hR = R * 0.78, hMax = R * 0.3;
     let peak = 20; for (let i = 0; i < HIST; i++) peak = Math.max(peak, opHist[i]);
     for (let i = 0; i < HIST; i++) {
       const v = opHist[(opHistHead + i) % HIST] / peak; // oldest first
-      const a = -Math.PI / 2 + (i / HIST) * TAU, len = 1.5 + v * hMax;
-      const c = gradient(i / HIST);
-      ctx.lineWidth = 2; ctx.strokeStyle = rgba(c, (0.12 + v * 0.55) * (0.35 + 0.65 * (i / HIST)) * alpha);
-      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * hR, cy + Math.sin(a) * hR); ctx.lineTo(cx + Math.cos(a) * (hR - len), cy + Math.sin(a) * (hR - len)); ctx.stroke();
+      const a = top0 + (i / HIST) * TAU, len = 1.5 + v * hMax;
+      ctx.lineWidth = 2; ctx.strokeStyle = rgba(gradient(i / HIST), (0.12 + v * 0.55) * (0.35 + 0.65 * (i / HIST)) * alpha);
+      ctx.beginPath(); ctx.moveTo(...at(a, hR)); ctx.lineTo(...at(a, hR - len)); ctx.stroke();
     }
 
     // The context window: a track, the used part, and the auto-compact mark.
-    const top0 = -Math.PI / 2, used = ctxShown;
-    arc(R, 0, TAU, 6, rgba(dark ? WHITE : [100, 116, 139], 0.07 * alpha));
+    const used = ctxShown;
+    arc(R, 0, TAU, 6, rgba(ink, 0.07 * alpha));
     if (used > 0.002) {
       const danger = st.compactAt ? Math.max(0, (used - st.compactAt * 0.8) / (st.compactAt * 0.2)) : 0;
       const segs = Math.max(2, Math.ceil(used * 90));
@@ -1496,37 +1640,75 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
         arc(R, a0, a1, 14 + danger * 6, rgba(c, 0.1 * alpha * shimmer));
         arc(R, a0, a1, 5, rgba(c, (0.6 + danger * 0.3 * (0.5 + 0.5 * Math.sin(time * 6))) * alpha * shimmer));
       }
-      const ea = top0 + used * TAU;
-      ctx.fillStyle = rgba(WHITE, 0.9 * alpha); ctx.beginPath(); ctx.arc(cx + Math.cos(ea) * R, cy + Math.sin(ea) * R, 3.2, 0, TAU); ctx.fill();
+      dot(...at(top0 + used * TAU, R), 3.2, rgba(WHITE, 0.9 * alpha));
     }
     if (st.compactAt) {
-      const a = top0 + st.compactAt * TAU, i0 = R - 11, i1 = R + 11;
+      const a = top0 + st.compactAt * TAU;
       ctx.lineWidth = 2; ctx.strokeStyle = rgba(AMBER, 0.7 * alpha);
-      ctx.beginPath(); ctx.moveTo(cx + Math.cos(a) * i0, cy + Math.sin(a) * i0); ctx.lineTo(cx + Math.cos(a) * i1, cy + Math.sin(a) * i1); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(...at(a, R - 11)); ctx.lineTo(...at(a, R + 11)); ctx.stroke();
+    }
+    // Cache hits: the share of input tokens served from cache, just inside the context ring.
+    const cacheFrac = st.usage?.input ? Math.min(1, (st.usage.cached || 0) / st.usage.input) : 0;
+    if (cacheFrac > 0) arc(R - 12, top0, top0 + cacheFrac * TAU, 2, rgba(ACCENT2, 0.6 * alpha));
+
+    // The plan: one segment per todo around the ring (done, in progress, still to do).
+    const todos = st.todos || [];
+    if (todos.length) {
+      const seg = TAU / todos.length, rr = R * 1.1;
+      todos.forEach((td, i) => {
+        const a0 = top0 + i * seg + 0.05, a1 = top0 + (i + 1) * seg - 0.05;
+        if (td.status === 'completed') arc(rr, a0, a1, 3, rgba(OK, 0.7 * alpha));
+        else if (td.status === 'in_progress') {
+          arc(rr, a0, a1, 3, rgba(ACCENT, (0.35 + 0.3 * Math.sin(time * 4)) * alpha));
+          const p = (time * 0.6) % 1; arc(rr, a0 + (a1 - a0) * p, a0 + (a1 - a0) * Math.min(1, p + 0.15), 5, rgba(lerp(ACCENT, WHITE, 0.5), 0.9 * alpha));
+        } else arc(rr, a0, a1, 2, rgba(ink, 0.14 * alpha));
+      });
     }
     // Waiting on you: an amber halo.
-    if (st.waiting) arc(R * 1.1, 0, TAU, 3, rgba(AMBER, (0.35 + 0.3 * Math.sin(time * 4)) * alpha));
+    if (st.waiting) arc(R * 1.18, 0, TAU, 3, rgba(AMBER, (0.35 + 0.3 * Math.sin(time * 4)) * alpha));
 
-    // Readouts around the ring (faint, out of the text's way at the ring's edge).
-    const fmt = (n) => (n >= 1e6 ? (n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n)));
-    const faint = rgba(dark ? [203, 213, 225] : [71, 85, 105], 0.55 * alpha);
-    // A small readout in the corner, under the header, out of the conversation's way.
-    const hx = left + mw - 24; let hy = top + 78;
-    const line = (str, size = 11, c = faint) => { text(str, hx, hy, size, c, 'right'); hy += size + 6; };
-    if (st.win) line(`context ${fmt(st.ctx || 0)} / ${fmt(st.win)} · ${(ctxShown * 100).toFixed(0)}%${compacting ? ' · compacting…' : ''}`);
-    line(`${opRate < 1 ? '0' : opRate.toFixed(0)} tok/s${st.model ? ' · ' + st.model : ''}`);
-    const busy = tools.filter((t) => t.done < 0).length;
-    if (busy || moonCount(st)) line(`${busy} tool${busy === 1 ? '' : 's'} · ${(st.subagents || []).length} sub-agent${(st.subagents || []).length === 1 ? '' : 's'} · ${st.jobs || 0} job${st.jobs === 1 ? '' : 's'}`);
-    if (st.usage) line(`in ${fmt(st.usage.input || 0)} · cached ${fmt(st.usage.cached || 0)} · out ${fmt(st.usage.output || 0)} · ${st.usage.requests || 0} req`, 10, rgba(dark ? [148, 163, 184] : [100, 116, 139], 0.45 * alpha));
+    // The tool clock: every tool call of the last two minutes as an arc, now at the top, older
+    // going anticlockwise, coloured by kind; a running one grows until it finishes.
+    const tlR = R * 1.33;
+    for (let i = 0; i < 4; i++) { const a = top0 - (i / 4) * TAU; ctx.lineWidth = 1; ctx.strokeStyle = rgba(ink, 0.12 * alpha); ctx.beginPath(); ctx.moveTo(...at(a, tlR - 6)); ctx.lineTo(...at(a, tlR + 6)); ctx.stroke(); }
+    timeline.forEach((e, i) => {
+      const end = e.t1 ?? time, a1 = top0 - ((time - end) / TIMELINE_SPAN) * TAU, a0 = Math.max(top0 - TAU, top0 - ((time - e.t0) / TIMELINE_SPAN) * TAU);
+      const c = e.state === 'error' ? ERR : CAT_COL[e.cat], lane = tlR + ((i % 3) - 1) * 5;
+      arc(lane, a0 - 0.006, a1 + 0.006, e.t1 === null ? 4 : 3, rgba(c, (e.t1 === null ? 0.9 : 0.55) * alpha));
+      if (e.t1 === null) dot(...at(a1, lane), 3, rgba(lerp(c, WHITE, 0.5), alpha));
+    });
+
+    // Changed files: nodes on an outer ring, green bars out for lines added, red in for removed.
+    const files = (st.changes || []).slice(0, 18), fR = Math.min(R * 1.72, mh * 0.44, mw * 0.44);
+    const fileAt = new Map();
+    files.forEach((f, i) => {
+      const a = top0 + ((i + 0.5) / files.length) * TAU + 0.3, [x, y] = at(a, fR), fl = fileFlash.get(f.path) || 0;
+      fileAt.set(f.path, [a, x, y]);
+      const add = Math.log2(1 + (f.added || 0)) * 5, del = Math.log2(1 + (f.removed || 0)) * 5;
+      ctx.lineWidth = 3;
+      if (add) { ctx.strokeStyle = rgba(OK, 0.65 * alpha); ctx.beginPath(); ctx.moveTo(...at(a, fR + 6)); ctx.lineTo(...at(a, fR + 6 + add)); ctx.stroke(); }
+      if (del) { ctx.strokeStyle = rgba(ERR, 0.6 * alpha); ctx.beginPath(); ctx.moveTo(...at(a, fR - 6)); ctx.lineTo(...at(a, fR - 6 - del)); ctx.stroke(); }
+      if (fl) dot(x, y, 6 + (1 - fl) * 22, rgba(ACCENT3, 0.35 * fl * alpha));
+      dot(x, y, 3.2, rgba(lerp(ACCENT3, WHITE, 0.4 + fl * 0.5), (0.7 + fl * 0.3) * alpha));
+      if (files.length <= 10) {
+        const name = f.path.split('/').pop(), [lx, ly] = at(a, fR + 14 + add), right = Math.cos(a) >= 0;
+        text(name.length > 22 ? name.slice(0, 21) + '…' : name, lx + (right ? 4 : -4), ly, 10, rgba(dark ? [203, 213, 225] : [71, 85, 105], (0.45 + fl * 0.4) * alpha), right ? 'left' : 'right');
+      }
+    });
+    for (const b of beams) { // an edit: a bolt of light from the core to the file
+      const p = fileAt.get(b.path); if (!p) continue;
+      const [x, y] = [p[1], p[2]], [sx, sy] = at(p[0], core);
+      const hx = sx + (x - sx) * Math.min(1, b.t * 1.6), hy = sy + (y - sy) * Math.min(1, b.t * 1.6);
+      ctx.lineWidth = 2.5; ctx.strokeStyle = rgba(ACCENT3, 0.7 * (1 - b.t) * alpha); ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(hx, hy); ctx.stroke();
+      dot(hx, hy, 3, rgba(WHITE, (1 - b.t) * alpha));
+    }
 
     // Sub-agents and background jobs: moons just outside the ring.
-    const moons = [...(st.subagents || []).map((m) => ({ ...m, col: ACCENT2 })), ...Array.from({ length: st.jobs || 0 }, (_, i) => ({ id: 'job' + i, label: '', col: GREY }))];
+    const moons = [...(st.subagents || []).map((m) => ({ ...m, col: OK })), ...Array.from({ length: st.jobs || 0 }, (_, i) => ({ id: 'job' + i, label: '', col: GREY }))];
     moons.forEach((m, i) => {
-      const a = opSpin * 0.9 + (i / moons.length) * TAU, r = R * 1.22, x = cx + Math.cos(a) * r, y = cy + Math.sin(a) * r;
-      const p = 0.6 + 0.4 * Math.sin(time * 3 + i);
-      ctx.fillStyle = rgba(m.col, 0.18 * p * alpha); ctx.beginPath(); ctx.arc(x, y, 11, 0, TAU); ctx.fill();
-      ctx.fillStyle = rgba(lerp(m.col, WHITE, 0.4), 0.9 * alpha); ctx.beginPath(); ctx.arc(x, y, 3.6, 0, TAU); ctx.fill();
-      arc(R * 1.22, a - 0.25, a - 0.02, 1.5, rgba(m.col, 0.35 * alpha));
+      const a = opSpin * 0.9 + (i / moons.length) * TAU, rr = R * 1.22, [x, y] = at(a, rr), p = 0.6 + 0.4 * Math.sin(time * 3 + i);
+      dot(x, y, 11, rgba(m.col, 0.18 * p * alpha)); dot(x, y, 3.6, rgba(lerp(m.col, WHITE, 0.4), 0.9 * alpha));
+      arc(rr, a - 0.25, a - 0.02, 1.5, rgba(m.col, 0.35 * alpha));
       if (m.label) text(m.label.slice(0, 28), x, y + 16, 10, rgba(lerp(m.col, WHITE, 0.3), 0.6 * alpha));
     });
 
@@ -1537,35 +1719,33 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       const x = cx + Math.cos(a) * Math.min(mw * 0.44, R * 2.1), y = cy + Math.sin(a) * Math.min(mh * 0.42, R * 1.6);
       planets.set(p.id, [x, y]);
       const c = p.waiting ? AMBER : ACCENT3, pr = 7 + 2 * Math.sin(time * 2.4 + i);
-      ctx.fillStyle = rgba(c, 0.16 * alpha); ctx.beginPath(); ctx.arc(x, y, pr * 2.4, 0, TAU); ctx.fill();
-      ctx.fillStyle = rgba(lerp(c, WHITE, 0.35), 0.85 * alpha); ctx.beginPath(); ctx.arc(x, y, pr * 0.6, 0, TAU); ctx.fill();
+      dot(x, y, pr * 2.4, rgba(c, 0.16 * alpha)); dot(x, y, pr * 0.6, rgba(lerp(c, WHITE, 0.35), 0.85 * alpha));
       ctx.setLineDash([2, 5]); ctx.lineWidth = 1; ctx.strokeStyle = rgba(c, 0.18 * alpha);
       ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(cx + (x - cx) * 0.3, cy + (y - cy) * 0.3); ctx.stroke(); ctx.setLineDash([]);
       if (p.title) text(p.title.slice(0, 26), x, y + 20, 10, rgba(lerp(c, WHITE, 0.3), 0.6 * alpha));
     });
 
-    // Tool calls: satellites on tethers, named, pulsing with their output.
+    // Tool calls: satellites on tethers, coloured by kind, crackling as they launch.
     for (const t of tools) {
-      const r = R * (0.35 + 1.05 * t.r), x = cx + Math.cos(t.angle) * r, y = cy + Math.sin(t.angle) * r;
-      const c = { running: ACCENT3, waiting: AMBER, ok: OK, error: ERR, cancelled: GREY }[t.state];
+      const r = R * (0.35 + 1.05 * t.r), [x, y] = at(t.angle, r);
+      const c = t.state === 'running' ? CAT_COL[t.cat] : { waiting: AMBER, ok: OK, error: ERR, cancelled: GREY }[t.state];
       const fade = t.done >= 0 ? Math.max(0, 1 - Math.max(0, t.done - 0.9) * 2.5) : Math.min(1, t.life * 4);
-      const cxr = cx + Math.cos(t.angle) * core, cyr = cy + Math.sin(t.angle) * core;
-      ctx.lineWidth = 1.2; ctx.strokeStyle = rgba(c, 0.35 * fade * alpha);
-      ctx.beginPath(); ctx.moveTo(cxr, cyr); ctx.lineTo(x, y); ctx.stroke();
-      for (const p of t.pulses) { // tool output flowing back to the model
-        const px = x + (cxr - x) * p, py = y + (cyr - y) * p;
-        ctx.fillStyle = rgba(lerp(c, WHITE, 0.5), (1 - p) * 0.9 * fade * alpha); ctx.beginPath(); ctx.arc(px, py, 2.6, 0, TAU); ctx.fill();
+      const [sx, sy] = at(t.angle, core);
+      if (t.life < 0.45) { // launch: a jagged arc, redrawn every frame so it crackles
+        ctx.lineWidth = 1.6; ctx.strokeStyle = rgba(lerp(c, WHITE, 0.5), (1 - t.life / 0.45) * 0.9 * alpha);
+        ctx.beginPath(); ctx.moveTo(sx, sy);
+        for (let k = 1; k < 8; k++) { const u = k / 8, j = (Math.random() - 0.5) * 18; ctx.lineTo(sx + (x - sx) * u - Math.sin(t.angle) * j, sy + (y - sy) * u + Math.cos(t.angle) * j); }
+        ctx.lineTo(x, y); ctx.stroke();
       }
+      ctx.lineWidth = 1.2; ctx.strokeStyle = rgba(c, 0.35 * fade * alpha);
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(x, y); ctx.stroke();
+      for (const p of t.pulses) dot(x + (sx - x) * p, y + (sy - y) * p, 2.6, rgba(lerp(c, WHITE, 0.5), (1 - p) * 0.9 * fade * alpha)); // output flowing back
       const busy = t.state === 'running' || t.state === 'waiting';
       const sz = 6 + (busy ? Math.sin(time * 5 + t.angle) * 1.2 : 0) + (t.done >= 0 && t.done < 0.4 ? (0.4 - t.done) * 30 : 0);
-      ctx.fillStyle = rgba(c, 0.18 * fade * alpha); ctx.beginPath(); ctx.arc(x, y, sz * 2.4, 0, TAU); ctx.fill();
-      ctx.fillStyle = rgba(lerp(c, WHITE, 0.35), 0.95 * fade * alpha); ctx.beginPath(); ctx.arc(x, y, Math.min(sz, 9) * 0.55, 0, TAU); ctx.fill();
-      if (busy) { // a spinning ring while it works
-        ctx.lineWidth = 1.4; ctx.strokeStyle = rgba(c, 0.8 * fade * alpha);
-        ctx.beginPath(); ctx.arc(x, y, 11, time * 4 + t.angle, time * 4 + t.angle + 4.2); ctx.stroke();
-      }
-      const out = Math.cos(t.angle) >= 0 ? 'left' : 'right';
-      text(t.name, x + (out === 'left' ? 18 : -18), y, 11, rgba(lerp(c, WHITE, 0.35), 0.75 * fade * alpha), out);
+      dot(x, y, sz * 2.4, rgba(c, 0.18 * fade * alpha)); dot(x, y, Math.min(sz, 9) * 0.55, rgba(lerp(c, WHITE, 0.35), 0.95 * fade * alpha));
+      if (busy) { ctx.lineWidth = 1.4; ctx.strokeStyle = rgba(c, 0.8 * fade * alpha); ctx.beginPath(); ctx.arc(x, y, 11, time * 4 + t.angle, time * 4 + t.angle + 4.2); ctx.stroke(); }
+      const right = Math.cos(t.angle) >= 0;
+      text(t.name, x + (right ? 18 : -18), y, 11, rgba(lerp(c, WHITE, 0.35), 0.75 * fade * alpha), right ? 'left' : 'right');
     }
 
     // The characters themselves.
@@ -1585,6 +1765,39 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
       }
       const c = gl.kind === 'user' ? WHITE : KIND_COL[gl.kind];
       text(gl.ch, x, y, gl.size, rgba(gl.kind === 'user' ? c : lerp(c, WHITE, 0.25), a * alpha));
+    }
+
+    // The readout: one line in the empty middle of the row under the message box, where messages
+    // never go. The most important figures come first; what doesn't fit is left out.
+    const slot = document.querySelector('.composer-meta > .spacer')?.getBoundingClientRect();
+    if (slot && slot.width > 90) {
+      const fmt = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(Math.round(n)));
+      const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+      const base = rgba(dark ? [203, 213, 225] : [71, 85, 105], 0.6 * alpha), dim = rgba(dark ? [148, 163, 184] : [100, 116, 139], 0.5 * alpha);
+      const busy = tools.filter((t) => t.done < 0).length, subs = (st.subagents || []).length, chg = st.changes || [];
+      const items = [];
+      if (st.win) items.push([`ctx ${fmt(st.ctx || 0)}/${fmt(st.win)} ${(ctxShown * 100).toFixed(0)}%${compacting ? ' compacting…' : ''}`, base, `ctx ${(ctxShown * 100).toFixed(0)}%`]);
+      items.push([`${opRate < 1 ? 0 : opRate.toFixed(0)} tok/s`, base]);
+      if (busy || subs || st.jobs) items.push([[busy && plural(busy, 'tool'), subs && plural(subs, 'agent'), st.jobs && plural(st.jobs, 'job')].filter(Boolean).join(' '), base, busy ? plural(busy, 'tool') : null]);
+      if (todos.length) items.push([`plan ${todos.filter((t) => t.status === 'completed').length}/${todos.length}`, dim]);
+      if (chg.length) items.push([`+${chg.reduce((n, c) => n + (c.added || 0), 0)} −${chg.reduce((n, c) => n + (c.removed || 0), 0)} in ${plural(chg.length, 'file')}`, dim]);
+      if (lastTtft !== null) items.push([`first token ${lastTtft.toFixed(1)}s`, dim]);
+      if (st.usage?.input) items.push([`cache ${(cacheFrac * 100).toFixed(0)}%`, dim]);
+      if (st.usage) items.push([`${st.usage.requests || 0} req · in ${fmt(st.usage.input || 0)} out ${fmt(st.usage.output || 0)}`, dim]);
+      for (const [k, n] of Object.entries(catCounts)) if (n) items.push([`${k} ${n}`, rgba(CAT_COL[k], 0.8 * alpha)]);
+      ctx.font = `11px ${MONO}`;
+      const sep = ctx.measureText('  ·  ').width, room = slot.width - 24;
+      const shown = []; let used = 0;
+      for (const [long, c, short] of items) { // a long item that doesn't fit may still fit in its short form
+        const extra = shown.length ? sep : 0, str = used + ctx.measureText(long).width + extra <= room ? long : short;
+        if (!str || used + ctx.measureText(str).width + extra > room) break;
+        shown.push([str, c]); used += ctx.measureText(str).width + extra;
+      }
+      let x = slot.right - 12 - used; const y = slot.top + slot.height / 2;
+      shown.forEach(([str, c], i) => {
+        if (i) { text('·', x + sep / 2, y, 11, dim); x += sep; }
+        text(str, x, y, 11, c, 'left'); x += ctx.measureText(str).width;
+      });
     }
   }
 
@@ -1651,7 +1864,7 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
     const lingering = scene === 'nebula' ? particles.length : scene === 'hyperspace' ? rings.length
       : scene === 'fireworks' ? rockets.length + sparks.length + flashes.length
       : scene === 'lightning' ? bolts.length + boltSparks.length || fadeOut > 0
-      : scene === 'operator' ? glyphs.length || fadeOut > 0 : fadeOut > 0;
+      : scene === 'operator' ? glyphs.length + comets.length + synapses.length || fadeOut > 0 : fadeOut > 0;
     if (on || lingering) raf = requestAnimationFrame(frame);
     else { last = 0; ctx.clearRect(0, 0, w, h); }
   }
@@ -1669,7 +1882,7 @@ export function createVisualizerBg({ isWorking, getStats = () => null }) {
     configure(cfg = {}) {
       mode = ['always', 'agent'].includes(cfg.vizBackground) ? cfg.vizBackground : 'off';
       const next = SCENES.some(([id]) => id === cfg.vizScene) ? cfg.vizScene : 'nebula';
-      if (next !== scene) { scene = next; particles = []; rings = []; rockets = []; sparks = []; flashes = []; bolts = []; boltSparks = []; glyphs = []; tools = []; }
+      if (next !== scene) { scene = next; particles = []; rings = []; rockets = []; sparks = []; flashes = []; bolts = []; boltSparks = []; glyphs = []; tools = []; synapses = []; comets = []; beams = []; opWaves = []; }
       wake();
     },
     /** Call when an agent starts or stops, so 'agent' mode can show or hide it. */

@@ -1657,20 +1657,33 @@ function renderStatus() {
   const setLabel = () => {
     const label = statusLabel(r.status || 'Thinking…');
     if (text.textContent === label) return;
-    const changed = !!text.textContent;
     text.textContent = label;
     text.title = label;
-    if (changed) { text.classList.remove('swap'); void text.offsetWidth; text.classList.add('swap'); }
   };
   setLabel();
   const tick = () => {
     const t = fmtDuration(Date.now() - r.startedAt);
     if (time.textContent !== t) time.textContent = t;
     setLabel();
+    syncThinkingRow();
   };
   tick();
   statusTimer = setInterval(tick, 1000);
   updateSend();
+}
+
+/** Like Claude Code, one line while the model thinks: the live "Thinking" row in the transcript
+ *  carries the status words and the timer (and opens to show the thoughts), and the status line
+ *  under the chat hides itself (styles.css) until the row turns into "Thought for Ns". */
+function syncThinkingRow() {
+  const row = transcript.root.querySelector('details.reasoning.live > summary');
+  if (!row || el.status.classList.contains('hidden')) return;
+  const label = row.querySelector('.label'), text = el.status.querySelector('.status-text')?.textContent;
+  if (text && label.textContent !== text) label.textContent = text;
+  let t = row.querySelector('.r-time');
+  if (!t) { t = h('span.r-time'); label.after(t); }
+  const now = el.status.querySelector('.status-time')?.textContent || '';
+  if (t.textContent !== now) t.textContent = now;
 }
 
 function renderQueue(count) {
@@ -1704,6 +1717,8 @@ function vizStats() {
     waiting: s ? state.waiting.has(s.id) : false,
     subagents: (s?.subagents || []).filter((r) => r.status === 'running').map((r) => ({ id: r.id, label: r.label })),
     jobs: (s?.jobs || []).filter((j) => j.status === 'running' && j.kind !== 'agent').length,
+    todos: s?.todos || [],
+    changes: s?.changesSummary || [],
     sessions: [...state.running.keys()].filter((id) => id !== s?.id)
       .map((id) => ({ id, title: state.sessions.find((x) => x.id === id)?.title || '', waiting: state.waiting.has(id) })),
   };
@@ -1770,6 +1785,7 @@ function onAgentEvent(ev) {
       break;
     case 'assistant:delta':
       transcript.delta(ev);
+      if (ev.reasoning) syncThinkingRow(); // the row may have just appeared: give it the status at once
       break;
     case 'assistant:end':
       s.messages.push(ev.message);

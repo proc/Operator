@@ -992,7 +992,7 @@ export class Transcript {
     if (a.reasoningEl) return;
     const body = h('div.reasoning-body.assistant-text'); // thinking is markdown too: lists, code, headings
     const label = h('span.label', 'Thinking…');
-    a.reasoningEl = h('details.reasoning.live', h('summary', icon('chevron', 'chev'), icon('brain'), label), body);
+    a.reasoningEl = h('details.reasoning.live', h('summary', icon('chevron', 'chev'), icon('brain'), h('span.spin-think', { 'aria-hidden': 'true' }), label), body);
     // Verbose view shows thinking as it streams. A block the user collapses (or opens) stays that way.
     if (this.view === 'verbose') { a.reasoningEl.open = true; a.reasoningEl.dataset.viewOpen = '1'; }
     a.reasoningEl.querySelector('summary').addEventListener('click', () => { a.reasoningEl.dataset.userToggled = '1'; });
@@ -1003,6 +1003,7 @@ export class Transcript {
 
   endThinking(a) {
     a.reasoningEl.classList.remove('live');
+    a.reasoningEl.querySelector('.r-time')?.remove(); // the status timer it carried while live
     const secs = Math.max(1, Math.round((Date.now() - a.startedAt) / 1000));
     a.reasoningLabel.textContent = `Thought for ${secs}s`;
     a.thoughtSecs = secs;
