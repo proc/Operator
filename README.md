@@ -4,8 +4,6 @@
 
 A desktop agentic coding harness (in the spirit of Claude Code / Codex) built on Electron. Works with any **OpenAI-compatible** `/chat/completions` endpoint: OpenAI, OpenRouter, Groq, DeepSeek, Together, Mistral, xAI, Gemini, Ollama, LM Studio, vLLM, etc. It also has a native Claude (Anthropic API) provider.
 
-<p align="center"><img src="screenshot1.png" alt="Operator mid-task: the agent's thinking and bash steps in the chat, with tasks, changed files, context and usage in the side panel" width="900"></p>
-
 ## Quick start
 
 ```bash
